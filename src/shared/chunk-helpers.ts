@@ -2,7 +2,7 @@
 //  All-Downloader — Chunk Visualization Helpers
 //  Standardized telemetry extraction & chunk rendering for UI
 // ============================================================
-import { formatBytes } from './utils.js';
+import { formatBytes, escapeHtml } from './utils.js';
 
 export interface VisualChunk {
   index: number;
@@ -25,8 +25,8 @@ export function getVisualChunks(dl: any): VisualChunk[] {
     return dl.segments.map((s: any, i: number) => {
       const length = Math.max(1, (s.end - s.start + 1) || 1);
       const chunkRecv = Math.min(length, Math.max(0, s.received || 0));
-      const percent = state === 'completed' ? 100 : Math.min(100, Math.round((chunkRecv / length) * 100));
-      const done = s.done || percent === 100 || state === 'completed';
+      const done = Boolean(s.done || chunkRecv >= length || state === 'completed');
+      const percent = done ? 100 : Math.min(99, Math.floor((chunkRecv / length) * 100));
       const isDownloading = !done && state === 'downloading' && (chunkRecv > 0 || i === 0);
 
       const status: 'done' | 'downloading' | 'pending' = done
@@ -43,8 +43,8 @@ export function getVisualChunks(dl: any): VisualChunk[] {
 
       return {
         index: i,
-        start: s.start || 0,
-        end: s.end || length,
+        start: s.start ?? 0,
+        end: s.end !== undefined ? s.end : length,
         length,
         received: chunkRecv,
         percent,
@@ -69,8 +69,9 @@ export function getVisualChunks(dl: any): VisualChunk[] {
 
   for (let i = 0; i < numChunks; i++) {
     const start = i * chunkSize;
+    if (total > 0 && start >= total) break;
     const end = total > 0 ? Math.min(start + chunkSize - 1, total - 1) : 0;
-    const length = Math.max(1, end - start + 1);
+    const length = total > 0 ? Math.max(1, end - start + 1) : 0;
     let chunkRecv = 0;
 
     if (state === 'completed') {
@@ -79,8 +80,8 @@ export function getVisualChunks(dl: any): VisualChunk[] {
       chunkRecv = Math.min(length, Math.max(0, received - start));
     }
 
-    const percent = state === 'completed' ? 100 : (total > 0 ? Math.min(100, Math.round((chunkRecv / length) * 100)) : 0);
-    const done = percent === 100 || state === 'completed';
+    const done = state === 'completed' || (length > 0 && chunkRecv >= length);
+    const percent = done ? 100 : (length > 0 ? Math.min(99, Math.floor((chunkRecv / length) * 100)) : 0);
     const isDownloading = !done && state === 'downloading' && chunkRecv > 0;
 
     const status: 'done' | 'downloading' | 'pending' = done
@@ -118,7 +119,7 @@ export function renderChunkDrawerHtml(dl: any): string {
   const isAllDone = isDone || (chunks.length > 0 && finishedCount === chunks.length);
 
   return `
-    <div class="chunk-drawer-content" data-drawer-id="${dl.id}">
+    <div class="chunk-drawer-content" data-drawer-id="${escapeHtml(dl.id)}">
       <div class="chunk-drawer-header">
         <span class="chunk-title-badge">${chunks.length} CHUNKS</span>
         <span class="chunk-done-status ${isAllDone ? 'all-done' : ''}">${finishedCount}/${chunks.length} Done</span>

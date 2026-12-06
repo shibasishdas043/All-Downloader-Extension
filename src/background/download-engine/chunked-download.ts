@@ -8,6 +8,7 @@
 //  - Graceful fallback detection (RangeNotSupportedError)
 // ============================================================
 import { saveChunk, loadChunk } from '../storage.js';
+import * as storage from '../storage.js';
 import type { DownloadResult } from '../../shared/types.js';
 import type { ChunkedDownloadParams, SegmentDescriptor, SegmentFetchParams } from './types.js';
 import { getRegistryEntry } from './registry.js';
@@ -88,6 +89,39 @@ export class ResourceModifiedError extends Error {
   }
 }
 
+async function loadVerifiedChunk(
+  downloadId: string,
+  seg: SegmentDescriptor,
+  expectedBytes: number,
+  totalSize: number,
+  download: ChunkedDownloadParams['download'],
+): Promise<number | null> {
+  let loadRecordFn: typeof storage.loadChunkRecord | undefined;
+  try {
+    loadRecordFn = storage.loadChunkRecord;
+  } catch {
+    loadRecordFn = undefined;
+  }
+
+  if (typeof loadRecordFn === 'function') {
+    const rec = await loadRecordFn(downloadId, seg.index);
+    if (!rec || !rec.buffer) return null;
+    const size = (rec.buffer as any).size ?? (rec.buffer as any).byteLength ?? 0;
+    if (size !== expectedBytes) return null;
+    if (rec.generation && download.generation && rec.generation !== download.generation) return null;
+    if (rec.totalSize !== undefined && rec.totalSize !== totalSize) return null;
+    if (rec.start !== undefined && rec.end !== undefined && (rec.start !== seg.start || rec.end !== seg.end)) return null;
+    if (rec.etag && download.etag && rec.etag !== download.etag) return null;
+    if (rec.lastModified && download.lastModified && rec.lastModified !== download.lastModified) return null;
+    return size;
+  }
+
+  const existing = await loadChunk(downloadId, seg.index);
+  if (!existing) return null;
+  const existingSize = (existing as any).size ?? (existing as any).byteLength ?? 0;
+  return existingSize === expectedBytes ? existingSize : null;
+}
+
 export async function executeChunkedDownload({
   download,
   totalSize,
@@ -127,14 +161,11 @@ export async function executeChunkedDownload({
   for (const seg of segments) {
     const expectedBytes = seg.end - seg.start + 1;
     try {
-      const existing = await loadChunk(download.id, seg.index);
-      if (existing) {
-        const existingSize = (existing as any).size ?? (existing as any).byteLength ?? 0;
-        if (existingSize === expectedBytes) {
-          seg.done = true;
-          seg.received = existingSize;
-          verifiedStoredBytes += existingSize;
-        }
+      const verifiedSize = await loadVerifiedChunk(download.id, seg, expectedBytes, totalSize, download);
+      if (verifiedSize !== null) {
+        seg.done = true;
+        seg.received = verifiedSize;
+        verifiedStoredBytes += verifiedSize;
       }
     } catch (e) {
       console.warn(`[ADL] Error verifying existing chunk ${seg.index}:`, e);
@@ -157,6 +188,10 @@ export async function executeChunkedDownload({
   let activeWorkers = 0;
   let hasError: Error | null = null;
   let resolveDone: (() => void) | null = null;
+  const poolController = new AbortController();
+  const onParentAbort = () => poolController.abort();
+  if (controller.signal.aborted) poolController.abort();
+  else controller.signal.addEventListener('abort', onParentAbort, { once: true });
 
   const donePromise = new Promise<void>((resolve) => {
     resolveDone = resolve;
@@ -165,13 +200,13 @@ export async function executeChunkedDownload({
   async function poolWorker(): Promise<void> {
     activeWorkers++;
     try {
-      while (nextSegmentIndex < segments.length) {
-        if (controller.signal.aborted) {
+      while (nextSegmentIndex < segments.length && !hasError) {
+        if (poolController.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
 
         // Elastic scaling: if origin quota decreased (sibling download started), yield excess worker gracefully
-        const currentQuota = hostGovernor.getAllocatedQuota(download.id, download.url, settings.maxChunks || 8);
+        const currentQuota = hostGovernor.getAllocatedQuota(download.id, effectiveUrl, settings.maxChunks || 8);
         if (activeWorkers > currentQuota && activeWorkers > 1) {
           break;
         }
@@ -187,7 +222,8 @@ export async function executeChunkedDownload({
         await fetchSegmentWithRetry({
           download,
           seg,
-          controller,
+          totalSize,
+          controller: poolController,
           throttle,
           progress,
           emit: () => emit(segments),
@@ -199,6 +235,7 @@ export async function executeChunkedDownload({
     } catch (err: any) {
       if (!hasError && err?.name !== 'AbortError') {
         hasError = err;
+        poolController.abort();
       }
     } finally {
       activeWorkers--;
@@ -209,8 +246,8 @@ export async function executeChunkedDownload({
   }
 
   function maybeSpawnWorkers(): void {
-    if (controller.signal.aborted || hasError) return;
-    const currentQuota = hostGovernor.getAllocatedQuota(download.id, download.url, settings.maxChunks || 8);
+    if (poolController.signal.aborted || hasError) return;
+    const currentQuota = hostGovernor.getAllocatedQuota(download.id, effectiveUrl, settings.maxChunks || 8);
     while (activeWorkers < currentQuota && nextSegmentIndex < segments.length) {
       poolWorker();
     }
@@ -259,6 +296,7 @@ export async function executeChunkedDownload({
   } finally {
     clearInterval(stallWatcher);
     unsubscribeQuota();
+    controller.signal.removeEventListener('abort', onParentAbort);
   }
 
   progress.received = totalSize;
@@ -279,6 +317,7 @@ export async function executeChunkedDownload({
 export async function fetchSegmentWithRetry({
   download,
   seg,
+  totalSize,
   controller,
   throttle,
   progress,
@@ -288,16 +327,14 @@ export async function fetchSegmentWithRetry({
 
   // 1. Check if valid, non-corrupted chunk already exists in storage (resumability)
   if (!seg.done) {
-    const existing = await loadChunk(download.id, seg.index);
-    if (existing) {
-      const existingSize = (existing as any).size ?? (existing as any).byteLength ?? 0;
-      if (existingSize === expectedBytes) {
-        seg.done = true;
-        seg.received = existingSize;
-        progress.received += existingSize;
-        emit();
-        return;
-      }
+    const resolvedTotal = totalSize || download.filesize || 0;
+    const existingSize = await loadVerifiedChunk(download.id, seg, expectedBytes, resolvedTotal, download);
+    if (existingSize !== null) {
+      seg.done = true;
+      seg.received = existingSize;
+      progress.received += existingSize;
+      emit();
+      return;
     }
   } else {
     return;
@@ -316,6 +353,7 @@ export async function fetchSegmentWithRetry({
       await fetchSegmentOnce({
         download,
         seg,
+        totalSize,
         controller,
         throttle,
         progress,
@@ -362,6 +400,7 @@ export async function fetchSegmentWithRetry({
 export async function fetchSegmentOnce({
   download,
   seg,
+  totalSize,
   controller,
   throttle,
   progress,
@@ -386,15 +425,20 @@ export async function fetchSegmentOnce({
       headers['Referer'] = download.referrer;
     }
 
-    // HTTP Cache Coherence: send If-Range validator if available
-    if (download.etag) {
+    // HTTP Cache Coherence: send If-Range only with strong ETag (non-W/) or Last-Modified
+    if (download.etag && !download.etag.startsWith('W/')) {
       headers['If-Range'] = download.etag;
     } else if (download.lastModified) {
       headers['If-Range'] = download.lastModified;
     }
 
+    const attemptController = new AbortController();
+    const onAbort = () => attemptController.abort();
+    if (controller.signal.aborted) attemptController.abort();
+    else controller.signal.addEventListener('abort', onAbort, { once: true });
+
     const res = await fetch(targetUrl, {
-      signal: controller.signal,
+      signal: attemptController.signal,
       credentials: 'include',
       redirect: 'follow',
       headers,
@@ -407,39 +451,83 @@ export async function fetchSegmentOnce({
     // Handle HTML error response trap in chunked segment
     const ct = (res.headers.get('Content-Type') || '').toLowerCase();
     if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+      try { await res.body?.cancel(); } catch {}
+      controller.signal.removeEventListener('abort', onAbort);
       throw new Error(`Server returned HTML webpage instead of binary chunk for segment ${seg.index}`);
     }
 
     // Handle RFC 7232 precondition failed (file changed on server)
     if (res.status === 412) {
+      try { await res.body?.cancel(); } catch {}
+      controller.signal.removeEventListener('abort', onAbort);
       throw new ResourceModifiedError(`Precondition failed (412) for segment ${seg.index}`);
     }
 
     const remainingExpected = seg.end - currentOffset + 1;
-    // Handle server ignoring Range header
+    // Handle server ignoring Range header (including missing Content-Length on segment 0)
     if (res.status === 200) {
       const contentLength = parseInt(res.headers.get('Content-Length') || '0', 10);
-      if (contentLength > remainingExpected || currentOffset > 0) {
+      if (currentOffset > 0 || contentLength === 0 || contentLength > remainingExpected) {
+        try { await res.body?.cancel(); } catch {}
+        controller.signal.removeEventListener('abort', onAbort);
         throw new RangeNotSupportedError(`Server returned HTTP 200 full response instead of 206 for segment ${seg.index}`);
       }
     } else if (res.status === 206) {
+      // Resource coherence check against pinned strong ETag (skip weak W/ ETags per RFC 9110)
+      const segEtag = res.headers.get('ETag')?.trim();
+      if (
+        download.etag &&
+        segEtag &&
+        !download.etag.startsWith('W/') &&
+        !segEtag.startsWith('W/') &&
+        segEtag !== download.etag
+      ) {
+        try { await res.body?.cancel(); } catch {}
+        controller.signal.removeEventListener('abort', onAbort);
+        throw new ResourceModifiedError(`ETag changed during download for segment ${seg.index}`);
+      }
+
       const contentRange = res.headers.get('Content-Range');
       if (contentRange) {
         const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
         if (match) {
           const serverStart = parseInt(match[1], 10);
+          const serverEnd = parseInt(match[2], 10);
           if (serverStart !== currentOffset) {
+            try { await res.body?.cancel(); } catch {}
+            controller.signal.removeEventListener('abort', onAbort);
             throw new RangeNotSupportedError(
               `Content-Range start offset mismatch: expected ${currentOffset}, got ${serverStart}`
             );
           }
+          if (serverEnd < currentOffset || serverEnd > seg.end) {
+            try { await res.body?.cancel(); } catch {}
+            controller.signal.removeEventListener('abort', onAbort);
+            throw new RangeNotSupportedError(
+              `Content-Range end offset mismatch: expected <= ${seg.end}, got ${serverEnd}`
+            );
+          }
+          const expectedTotal = totalSize || download.filesize || 0;
+          if (match[3] !== '*' && expectedTotal > 0) {
+            const serverTotal = parseInt(match[3], 10);
+            if (serverTotal !== expectedTotal) {
+              try { await res.body?.cancel(); } catch {}
+              controller.signal.removeEventListener('abort', onAbort);
+              throw new ResourceModifiedError(
+                `Resource size changed during download: expected ${expectedTotal}, got ${serverTotal}`
+              );
+            }
+          }
         }
       }
     } else if (!res.ok) {
+      try { await res.body?.cancel(); } catch {}
+      controller.signal.removeEventListener('abort', onAbort);
       throw new Error(`HTTP ${res.status} for segment ${seg.index}`);
     }
 
     if (!res.body) {
+      controller.signal.removeEventListener('abort', onAbort);
       throw new Error(`Segment ${seg.index} response body is null`);
     }
 
@@ -450,11 +538,17 @@ export async function fetchSegmentOnce({
 
     try {
       while (true) {
-        const { done, value } = await readWithTimeout(reader, READ_TIMEOUT_MS, controller.signal);
+        const { done, value } = await readWithTimeout(reader, READ_TIMEOUT_MS, attemptController.signal);
         if (done) break;
 
         if (value && value.byteLength > 0) {
-          await throttle(value.byteLength, controller.signal);
+          const expectedTotalSeg = seg.end - seg.start + 1;
+          if (seg.received + value.byteLength > expectedTotalSeg) {
+            throw new RangeNotSupportedError(
+              `Segment ${seg.index} overflow: received ${seg.received + value.byteLength} bytes > expected ${expectedTotalSeg}`
+            );
+          }
+          await throttle(value.byteLength, attemptController.signal);
           currentBatch.push(value);
           currentBatchBytes += value.byteLength;
           seg.received += value.byteLength;
@@ -469,6 +563,8 @@ export async function fetchSegmentOnce({
         }
       }
     } catch (err: any) {
+      attemptController.abort();
+      try { await reader.cancel(); } catch {}
       if (currentBatch.length > 0) {
         blobParts.push(new Blob(currentBatch as BlobPart[]));
         currentBatch = [];
@@ -479,6 +575,7 @@ export async function fetchSegmentOnce({
       }
       throw err;
     } finally {
+      controller.signal.removeEventListener('abort', onAbort);
       try {
         reader.releaseLock();
       } catch {
@@ -509,7 +606,14 @@ export async function fetchSegmentOnce({
       );
     }
 
-    await saveChunk(download.id, seg.index, segBlob);
+    await saveChunk(download.id, seg.index, segBlob, {
+      generation: download.generation,
+      start: seg.start,
+      end: seg.end,
+      etag: download.etag,
+      lastModified: download.lastModified,
+      totalSize: totalSize || download.filesize || undefined,
+    });
   } finally {
     releaseSlot();
   }

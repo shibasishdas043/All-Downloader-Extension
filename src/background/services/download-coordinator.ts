@@ -10,6 +10,7 @@ import {
   upsertDownload, getDownload,
   loadDownloads, saveDownloads, recordCompletion, clearChunks, pruneOrphanChunks
 } from '../storage.js';
+import * as storageModule from '../storage.js';
 import { startDownload, pauseDownload, cancelDownload, RateLimiter } from '../download-engine.js';
 import { probeUrl, DEFAULT_HEAD_TIMEOUT_MS } from '../download-engine/probe.js';
 import { resolveRealMediaUrl, isHtmlContentType, isMediaIntent } from './media-link-resolver.js';
@@ -244,6 +245,7 @@ export class DownloadCoordinator {
 
     const download: DownloadItem = {
       id,
+      generation: generateId(),
       url,
       resolvedUrl: effectiveResolvedUrl,
       filename: effectiveName,
@@ -426,6 +428,9 @@ export class DownloadCoordinator {
           update.totalChunks = segments.length;
           dl.segments = segments;
           dl.totalChunks = segments.length;
+        } else if (segments && segments.length === 0) {
+          update.segments = [];
+          dl.segments = [];
         }
         await this.updateState(id, DOWNLOAD_STATE.DOWNLOADING as DownloadState, update);
         broadcastMessage({ type: MSG.DOWNLOAD_PROGRESS, id, ...update });
@@ -511,6 +516,7 @@ export class DownloadCoordinator {
               percent: 100,
               progress: 100,
               isReadyToSave: true,
+              preservedAt: Date.now(),
               error: null,
               errorMessage: `Download complete (${formatBytes(actualSize)})! Ready to save to disk.`,
             } as any);
@@ -549,25 +555,19 @@ export class DownloadCoordinator {
 
           // 1. Ensure Offscreen Document is active and retain assembly slot for this download
           retainOffscreenAssembly(id);
-          let response: any;
-          try {
-            await ensureOffscreenDocument();
+          await ensureOffscreenDocument();
 
-            // 2. Request Offscreen Document to create Blob URL from IndexedDB chunks (and compute hash if requested)
-            response = await chrome.runtime.sendMessage({
-              type: MSG.OFFSCREEN_CREATE_BLOB_URL,
-              downloadId: id,
-              chunkCount: result.chunkCount,
-              mimeType: result.mimeType,
-              verifyHash: shouldVerify,
-            });
-          } catch (offscreenErr: any) {
-            releaseOffscreenAssembly(id);
-            throw offscreenErr;
-          }
+          // 2. Request Offscreen Document to create Blob URL from IndexedDB chunks (and compute hash if requested)
+          const response: any = await chrome.runtime.sendMessage({
+            type: MSG.OFFSCREEN_CREATE_BLOB_URL,
+            downloadId: id,
+            chunkCount: result.chunkCount,
+            mimeType: result.mimeType,
+            verifyHash: shouldVerify,
+            expectedSize: actualSize,
+          });
 
           if (!response || !response.success || !response.blobUrl) {
-            releaseOffscreenAssembly(id);
             throw new Error(response?.error || 'Failed to assemble download chunks in offscreen document');
           }
 
@@ -580,7 +580,7 @@ export class DownloadCoordinator {
             if (expectedHash) {
               verified = actualHash.toLowerCase() === expectedHash.toLowerCase();
               if (!verified) {
-                releaseOffscreenAssembly(id);
+                revokeBlobUrl(response.blobUrl);
                 throw new Error(`Integrity check failed: SHA-256 mismatch (expected ${expectedHash}, got ${actualHash})`);
               }
             } else {
@@ -616,20 +616,36 @@ export class DownloadCoordinator {
           // 3. Initiate save via chrome.downloads.download() from the service worker.
           // Using the Downloads API directly (instead of <a>.click() in the offscreen doc) avoids
           // renderer-process ownership issues with large blob URLs on Windows that cause FILE_TRANSIENT_ERROR.
-          await new Promise<void>((resolve, reject) => {
-            chrome.downloads.download(
-              { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
-              (downloadId) => {
-                if (chrome.runtime.lastError || !downloadId) {
-                  reject(new Error(chrome.runtime.lastError?.message || 'chrome.downloads.download returned no ID'));
-                } else {
-                  this.extensionToChromeMap.set(id, downloadId);
-                  resolve();
+          try {
+            await new Promise<void>((resolve, reject) => {
+              chrome.downloads.download(
+                { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
+                (downloadId) => {
+                  if (chrome.runtime.lastError || !downloadId) {
+                    reject(new Error(chrome.runtime.lastError?.message || 'chrome.downloads.download returned no ID'));
+                  } else {
+                    this.extensionToChromeMap.set(id, downloadId);
+                    if (!this.pendingChromeDownloads.has(downloadId)) {
+                      keepAliveGuard.retain();
+                      this.pendingChromeDownloads.set(downloadId, {
+                        id,
+                        blobUrl,
+                        safeFilename: finalSafeFilename,
+                        fileSize: actualSize,
+                        targetSavePath: finalSavePath,
+                      });
+                    }
+                    resolve();
+                  }
                 }
-              }
-            );
-          });
-          keepAliveGuard.retain();
+              );
+            });
+          } catch (dlErr) {
+            this.pendingBlobSaves.delete(blobUrl);
+            this.ownBlobUrls.delete(blobUrl);
+            revokeBlobUrl(blobUrl);
+            throw dlErr;
+          }
         } catch (err: any) {
           console.error('[ADL] onComplete error:', err);
           releaseOffscreenAssembly(id);
@@ -688,6 +704,7 @@ export class DownloadCoordinator {
             const current = this.downloadCache.get(id);
             if ((current as any)?.autoReconnecting) {
               await this.updateState(id, DOWNLOAD_STATE.CONNECTING as DownloadState, {
+                autoReconnecting: false,
                 errorMessage: `Reconnecting (${attempt}/5)…`,
               } as any);
               this.queue.enqueue(id);
@@ -803,11 +820,25 @@ export class DownloadCoordinator {
         dl.smartFolder = routeRes.smartBadge.folder;
         dl.smartShelfKey = routeRes.smartBadge.shelfKey;
       }
-      const chunkCount = dl.totalChunks || (dl as any).chunkCount || 1;
+      let chunkCount = dl.totalChunks || (dl as any).chunkCount || 0;
+      if (!chunkCount || chunkCount <= 0) {
+        try {
+          if (typeof storageModule.getChunkCount === 'function') {
+            chunkCount = await storageModule.getChunkCount(id);
+          }
+        } catch {
+          // Ignore partial storage mocks in unit tests
+        }
+      }
+      if (!chunkCount || chunkCount <= 0) {
+        chunkCount = 1;
+      }
 
 
       retainOffscreenAssembly(id);
       await ensureOffscreenDocument();
+
+      const shouldVerify = Boolean(this.settings.verifyIntegrity && dl.hashExpected);
 
       // 1. Create the zero-copy blob in the offscreen document
       const response = await chrome.runtime.sendMessage({
@@ -815,12 +846,19 @@ export class DownloadCoordinator {
         downloadId: id,
         chunkCount,
         mimeType: dl.mimeType || 'application/octet-stream',
-        verifyHash: false,
+        verifyHash: shouldVerify,
+        expectedSize: actualSize,
       });
 
       if (!response || !response.success || !response.blobUrl) {
-        releaseOffscreenAssembly(id);
         throw new Error(response?.error || 'Failed to create blob in offscreen document');
+      }
+
+      if (shouldVerify && response.sha256 && dl.hashExpected) {
+        if (response.sha256.toLowerCase() !== dl.hashExpected.toLowerCase()) {
+          revokeBlobUrl(response.blobUrl);
+          throw new Error(`Integrity check failed: SHA-256 mismatch (expected ${dl.hashExpected}, got ${response.sha256})`);
+        }
       }
 
       const blobUrl = response.blobUrl;
@@ -832,24 +870,40 @@ export class DownloadCoordinator {
         safeFilename: routeRes.filename ? sanitizeFilename(routeRes.filename) : safeFilename,
         fileSize: actualSize,
       });
-      keepAliveGuard.retain();
 
       // 3. Initiate save via chrome.downloads.download() from the service worker.
       // Using the Downloads API directly avoids renderer-side blob URL ownership issues
       // that cause FILE_TRANSIENT_ERROR for large files (2+ GB) on Windows.
-      await new Promise<void>((resolve, reject) => {
-        chrome.downloads.download(
-          { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
-          (downloadId) => {
-            if (chrome.runtime.lastError || !downloadId) {
-              reject(new Error(chrome.runtime.lastError?.message || 'chrome.downloads.download returned no ID'));
-            } else {
-              this.extensionToChromeMap.set(id, downloadId);
-              resolve();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          chrome.downloads.download(
+            { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
+            (downloadId) => {
+              if (chrome.runtime.lastError || !downloadId) {
+                reject(new Error(chrome.runtime.lastError?.message || 'chrome.downloads.download returned no ID'));
+              } else {
+                this.extensionToChromeMap.set(id, downloadId);
+                if (!this.pendingChromeDownloads.has(downloadId)) {
+                  keepAliveGuard.retain();
+                  this.pendingChromeDownloads.set(downloadId, {
+                    id,
+                    blobUrl,
+                    safeFilename: routeRes.filename ? sanitizeFilename(routeRes.filename) : safeFilename,
+                    fileSize: actualSize,
+                    targetSavePath: savePath,
+                  });
+                }
+                resolve();
+              }
             }
-          }
-        );
-      });
+          );
+        });
+      } catch (dlErr) {
+        this.pendingBlobSaves.delete(blobUrl);
+        this.ownBlobUrls.delete(blobUrl);
+        revokeBlobUrl(blobUrl);
+        throw dlErr;
+      }
     } catch (err: any) {
       releaseOffscreenAssembly(id);
       await this.updateState(id, DOWNLOAD_STATE.PAUSED as DownloadState, {
@@ -1078,8 +1132,11 @@ export class DownloadCoordinator {
           errorMessage: null,
         });
       } else if (st === 'queued') {
-        // Pre-existing queued items only start if autoStart setting is enabled
-        if (this.settings.autoStart) {
+        const sched = dl.scheduledAt || dl.scheduledTime || null;
+        // Pre-existing queued items only start if autoStart setting is enabled (or scheduled in the future)
+        if (sched && sched > Date.now()) {
+          this.queue.enqueue(dl.id, sched);
+        } else if (this.settings.autoStart) {
           this.queue.enqueue(dl.id);
         }
       } else if (st === 'merging' || st === 'verifying') {
@@ -1306,26 +1363,21 @@ export class DownloadCoordinator {
 
     if (delta.state) {
       if (delta.state.current === 'complete') {
-        if (this.pendingChromeDownloads.has(delta.id)) {
-          keepAliveGuard.release();
-        }
-        this.pendingChromeDownloads.delete(delta.id);
-        this.pendingBlobSaves.delete(pending.blobUrl);
-        revokeBlobUrl(pending.blobUrl);
-        releaseOffscreenAssembly(pending.id);
-        await clearChunks(pending.id);
-
         const completedAt = Date.now();
         const dlRecord: any = await getDownload(pending.id);
         let resolvedSize = pending.fileSize || dlRecord?.filesize || dlRecord?.total || dlRecord?.receivedBytes || dlRecord?.received || 0;
         let actualFinalPath = pending.targetSavePath || pending.safeFilename;
         let actualFilename = pending.safeFilename;
+        let diskFileSize = 0;
 
         if (typeof chrome !== 'undefined' && chrome.downloads?.search) {
           try {
             const results = await chrome.downloads.search({ id: delta.id });
             if (results && results[0]) {
-              resolvedSize = results[0].fileSize || results[0].totalBytes || results[0].bytesReceived || resolvedSize;
+              diskFileSize = results[0].fileSize || results[0].totalBytes || results[0].bytesReceived || 0;
+              if (diskFileSize > 0) {
+                resolvedSize = diskFileSize;
+              }
               if (results[0].filename) {
                 actualFinalPath = results[0].filename;
                 actualFilename = getFilename(results[0].filename) || pending.safeFilename;
@@ -1336,7 +1388,48 @@ export class DownloadCoordinator {
           }
         }
 
+        // Post-write size verification: if Chrome reported a disk size that mismatches our expected
+        // assembled Blob size, preserve IndexedDB chunks and offer direct File System Access save.
+        if (pending.fileSize > 0 && diskFileSize > 0 && diskFileSize !== pending.fileSize) {
+          console.error(`[ADL] Post-write size mismatch for ${pending.safeFilename}: expected ${pending.fileSize} bytes, wrote ${diskFileSize} bytes. Preserving chunks.`);
+          if (this.pendingChromeDownloads.has(delta.id)) {
+            keepAliveGuard.release();
+          }
+          this.pendingChromeDownloads.delete(delta.id);
+          this.pendingBlobSaves.delete(pending.blobUrl);
+          this.ownBlobUrls.delete(pending.blobUrl);
+          revokeBlobUrl(pending.blobUrl);
+          releaseOffscreenAssembly(pending.id);
+          await this.updateState(pending.id, DOWNLOAD_STATE.PAUSED as DownloadState, {
+            error: null,
+            errorMessage: `Disk write size mismatch (${diskFileSize}/${pending.fileSize} bytes). Chunks preserved — click "Save to Disk" to save safely.`,
+            percent: 100,
+            progress: 100,
+            isReadyToSave: true,
+            preservedAt: Date.now(),
+          } as any);
+          broadcastMessage({
+            type: MSG.DOWNLOAD_PAUSED,
+            id: pending.id,
+            isReadyToSave: true,
+            error: `Disk write size mismatch. Click "Save to Disk" to save safely.`,
+          });
+          this.queue.markDone(pending.id);
+          await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
+          return;
+        }
+
+        if (this.pendingChromeDownloads.has(delta.id)) {
+          keepAliveGuard.release();
+        }
+        this.pendingChromeDownloads.delete(delta.id);
+        this.pendingBlobSaves.delete(pending.blobUrl);
+        revokeBlobUrl(pending.blobUrl);
+        releaseOffscreenAssembly(pending.id);
+        await clearChunks(pending.id);
+
         this.extensionToChromeMap.set(pending.id, delta.id);
+        this.queue.markDone(pending.id);
         const updatedDl = await this.updateState(pending.id, DOWNLOAD_STATE.COMPLETED as DownloadState, {
           chromeDownloadId: delta.id,
           completedAt,
@@ -1356,7 +1449,6 @@ export class DownloadCoordinator {
         });
 
         await recordCompletion(resolvedSize, completedAt - (dlRecord?.startedAt || completedAt));
-        this.queue.markDone(pending.id);
         broadcastMessage({
           type: MSG.DOWNLOAD_COMPLETED,
           id: pending.id,
@@ -1490,6 +1582,7 @@ export class DownloadCoordinator {
       await clearChunks(id);
     }
 
+    this.queue.markDone(id);
     const updatedDl = await this.updateState(id, DOWNLOAD_STATE.COMPLETED as DownloadState, {
       completedAt,
       percent: 100,
@@ -1507,7 +1600,6 @@ export class DownloadCoordinator {
     });
 
     await recordCompletion(resolvedSize, completedAt - (dlRecord?.startedAt || completedAt));
-    this.queue.markDone(id);
     broadcastMessage({
       type: MSG.DOWNLOAD_COMPLETED,
       id,
@@ -1528,23 +1620,14 @@ export class DownloadCoordinator {
   }
 
   public async handleChromeDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
-    if (!this.settings.interceptDownloads) return;
-
     if (!item.url) return;
 
-    // Only intercept newly created, active in-progress downloads
-    if (item.state && item.state !== 'in_progress') return;
-
-    // Ignore historical or restored downloads on browser startup (older than 60s)
-    if (item.startTime) {
-      const ageMs = Date.now() - new Date(item.startTime).getTime();
-      if (ageMs > 60_000) return;
-    }
-
+    // Always recognize our own assembled Blob URL saves first — regardless of interceptDownloads
+    // setting or whether Chrome already transitioned the fast Blob write to 'complete'.
     if (this.ownBlobUrls.has(item.url)) {
       this.ownBlobUrls.delete(item.url);
       const saveInfo = this.pendingBlobSaves.get(item.url);
-      if (saveInfo) {
+      if (saveInfo && !this.pendingChromeDownloads.has(item.id)) {
         keepAliveGuard.retain();
         this.pendingChromeDownloads.set(item.id, {
           id: saveInfo.id,
@@ -1555,6 +1638,17 @@ export class DownloadCoordinator {
         });
       }
       return;
+    }
+
+    if (!this.settings.interceptDownloads) return;
+
+    // Only intercept newly created, active in-progress downloads
+    if (item.state && item.state !== 'in_progress') return;
+
+    // Ignore historical or restored downloads on browser startup (older than 60s)
+    if (item.startTime) {
+      const ageMs = Date.now() - new Date(item.startTime).getTime();
+      if (ageMs > 60_000) return;
     }
 
     if (item.url.startsWith('blob:') || item.url.startsWith('data:')) return;
@@ -1748,7 +1842,10 @@ export class DownloadCoordinator {
     if (mappedChromeId) {
       try {
         if (typeof chrome.downloads.open === 'function') {
-          chrome.downloads.open(mappedChromeId);
+          const p: any = chrome.downloads.open(mappedChromeId);
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => chrome.downloads.show?.(mappedChromeId));
+          }
           if (chrome.runtime.lastError) {
             chrome.downloads.show(mappedChromeId);
           }
@@ -1775,9 +1872,9 @@ export class DownloadCoordinator {
         if (results && results.length > 0) {
           const match = results.find(r =>
             (dl.chromeDownloadId && r.id === dl.chromeDownloadId) ||
-            (r.filename && r.filename.endsWith(safeBase)) ||
+            (safeBase && r.filename && (r.filename.endsWith('/' + safeBase) || r.filename.endsWith('\\' + safeBase) || r.filename === safeBase)) ||
             (r.url && (r.url === dl.url || r.finalUrl === dl.url))
-          ) || results[0];
+          );
 
           if (match) {
             this.extensionToChromeMap.set(id, match.id);
@@ -1814,6 +1911,12 @@ export class DownloadCoordinator {
     }
     const chromeId = this.extensionToChromeMap.get(downloadId);
     if (chromeId !== undefined) {
+      if (this.nativeStreamDownloads.has(chromeId) && typeof chrome !== 'undefined' && chrome.downloads?.cancel) {
+        try {
+          const p = chrome.downloads.cancel(chromeId);
+          if (p && typeof (p as any).catch === 'function') (p as any).catch(() => {});
+        } catch {}
+      }
       this.nativeStreamDownloads.delete(chromeId);
       this.extensionToChromeMap.delete(downloadId);
       if (this.nativeStreamDownloads.size === 0) {
@@ -1832,6 +1935,7 @@ export class DownloadCoordinator {
       const current = this.downloadCache.get(id);
       if ((current as any)?.autoReconnecting) {
         await this.updateState(id, DOWNLOAD_STATE.CONNECTING as DownloadState, {
+          autoReconnecting: false,
           errorMessage: 'Reconnecting…',
         } as any);
         this.queue.enqueue(id);
@@ -1882,6 +1986,7 @@ export class DownloadCoordinator {
     const now = Date.now();
     const MAX_PRESERVED_TTL_MS = PRESERVED_CHUNKS_TTL_MS || (48 * 60 * 60 * 1000);
 
+    let expiredModified = false;
     for (const [id, dl] of Object.entries(all)) {
       const st = dl.status || (dl as any).state;
       if (dl.isReadyToSave) {
@@ -1890,7 +1995,10 @@ export class DownloadCoordinator {
           await clearChunks(id);
           dl.isReadyToSave = false;
           dl.status = DOWNLOAD_STATE.CANCELLED as DownloadState;
+          (dl as any).state = DOWNLOAD_STATE.CANCELLED;
           dl.errorMessage = 'Preserved chunks expired after 48 hours to reclaim disk space.';
+          this.downloadCache.set(id, dl);
+          expiredModified = true;
           finished.push(dl);
           continue;
         }
@@ -1910,7 +2018,7 @@ export class DownloadCoordinator {
       }
     }
 
-    if (finished.length > limit) {
+    if (finished.length > limit || expiredModified) {
       finished.sort((a, b) => (b.completedAt || b.createdAt || 0) - (a.completedAt || a.createdAt || 0));
       const kept = finished.slice(0, limit);
       const toDelete = finished.slice(limit);

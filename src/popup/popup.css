@@ -62,8 +62,12 @@
   margin: 0;
   padding: 0;
   border: none !important;
-  outline: none !important;
   box-shadow: none !important;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--accent, #219ebc);
+  outline-offset: 2px;
 }
 
 /* ── Root ────────────────────────────────────────────────────── */

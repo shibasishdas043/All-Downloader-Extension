@@ -22,10 +22,13 @@ export function updateBadge(downloads: Iterable<DownloadItem>): void {
     if (typeof chrome === 'undefined' || !chrome.action) return;
 
     if (activeCount > 0) {
-      chrome.action.setBadgeBackgroundColor({ color: '#219ebc' });
-      chrome.action.setBadgeText({ text: String(activeCount) });
+      const p1: any = chrome.action.setBadgeBackgroundColor({ color: '#219ebc' });
+      const p2: any = chrome.action.setBadgeText({ text: String(activeCount) });
+      if (p1 && typeof p1.catch === 'function') p1.catch(() => {});
+      if (p2 && typeof p2.catch === 'function') p2.catch(() => {});
     } else {
-      chrome.action.setBadgeText({ text: '' });
+      const p: any = chrome.action.setBadgeText({ text: '' });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
     }
   } catch {
     // Ignore when chrome.action is unavailable in worker/test context
@@ -48,7 +51,10 @@ export function openDashboard(view?: string): void {
   const targetUrl = view ? `${baseUrl}?view=${encodeURIComponent(view)}` : baseUrl;
   chrome.tabs.query({ url: `${baseUrl}*` }, (tabs) => {
     if (tabs && tabs.length > 0 && tabs[0]?.id) {
-      chrome.tabs.update(tabs[0].id, { url: targetUrl, active: true });
+      const updateOpts: chrome.tabs.UpdateProperties = view && tabs[0].url !== targetUrl
+        ? { url: targetUrl, active: true }
+        : { active: true };
+      chrome.tabs.update(tabs[0].id, updateOpts);
       if (tabs[0].windowId) {
         chrome.windows?.update(tabs[0].windowId, { focused: true });
       }
@@ -61,12 +67,13 @@ export function openDashboard(view?: string): void {
 export function showNotification(title: string, message: string): void {
   try {
     if (typeof chrome === 'undefined' || !chrome.notifications?.create) return;
-    chrome.notifications.create({
+    const p: any = chrome.notifications.create({
       type: 'basic',
       iconUrl: chrome.runtime?.getURL ? chrome.runtime.getURL('src/assets/icons/icon48.png') : '',
       title,
       message,
     });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
   } catch {
     // Ignore notification errors in test or headless environments
   }

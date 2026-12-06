@@ -68,7 +68,7 @@ export async function renderStats(): Promise<void> {
   const totalSec = Math.floor((totalTimeMs % 60000) / 1000);
   const totalTimeEl = document.getElementById('stat-total-time');
   if (totalTimeEl) {
-    totalTimeEl.textContent = totalMin > 60
+    totalTimeEl.textContent = totalMin >= 60
       ? `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`
       : totalMin > 0 ? `${totalMin}m ${totalSec}s` : `${totalSec}s`;
   }

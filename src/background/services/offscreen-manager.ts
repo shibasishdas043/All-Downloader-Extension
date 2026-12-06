@@ -2,6 +2,7 @@
 //  All-Downloader — Offscreen Document Manager
 // ============================================================
 import { MSG } from '../../shared/constants.js';
+import { keepAliveGuard } from './keep-alive.js';
 
 export interface PendingChromeDownload {
   id: string;
@@ -136,6 +137,8 @@ export function cleanupPendingChromeDownload(
       }
       revokeBlobUrl(pending.blobUrl);
       pendingChromeDownloads.delete(chromeDlId);
+      keepAliveGuard.release();
+      releaseOffscreenAssembly(pending.id);
       closeOffscreenDocumentIfIdle(pendingChromeDownloads.size > 0).catch(() => {});
       break;
     }

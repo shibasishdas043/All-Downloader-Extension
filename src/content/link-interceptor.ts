@@ -39,7 +39,16 @@ declare global {
     function addCandidate(raw: string | null | undefined) {
       if (!raw || typeof raw !== 'string') return;
       const trimmed = raw.trim();
-      if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('javascript:') || trimmed.startsWith('#')) return;
+      const lower = trimmed.toLowerCase();
+      if (
+        !trimmed ||
+        lower.startsWith('data:') ||
+        lower.startsWith('javascript:') ||
+        lower.startsWith('mailto:') ||
+        lower.startsWith('tel:') ||
+        lower.startsWith('vbscript:') ||
+        trimmed.startsWith('#')
+      ) return;
       try {
         const resolved = new URL(trimmed, window.location.href).href;
         urls.add(resolved);
@@ -192,7 +201,8 @@ declare global {
           -webkit-touch-callout: default !important;
         }
       `;
-      (document.head || document.documentElement || document).appendChild(style);
+      const target = document.head || document.documentElement;
+      if (target) target.appendChild(style);
     } catch {}
   }
 
@@ -298,13 +308,15 @@ declare global {
     } catch {}
   }
 
+  let blockerObserver: MutationObserver | null = null;
+
   function syncRightClickConfig(enabled: boolean) {
     isUnblockRightClickEnabled = enabled;
     try {
       window.postMessage({
         source: 'ALL_DOWNLOADER_RIGHT_CLICK_CONFIG',
         unblockRightClick: enabled,
-      }, '*');
+      }, window.location.origin || '*');
     } catch {}
 
     if (enabled) {
@@ -312,6 +324,7 @@ declare global {
       cleanBlockingAttributes();
     } else {
       removeUniversalUnblockStyles();
+      blockerObserver?.disconnect();
     }
   }
 
@@ -319,6 +332,7 @@ declare global {
   try {
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       chrome.storage.local.get('all_downloader_settings', (res) => {
+        if (chrome.runtime?.lastError) return;
         const s = (res?.all_downloader_settings as any);
         if (s && typeof s.unblockRightClick === 'boolean') {
           syncRightClickConfig(s.unblockRightClick);
@@ -347,11 +361,16 @@ declare global {
   // Initialize unblocking immediately and on DOM readiness
   injectUniversalUnblockStyles();
   cleanBlockingAttributes();
-  window.addEventListener('DOMContentLoaded', () => cleanBlockingAttributes(), { once: true });
+  window.addEventListener('DOMContentLoaded', () => {
+    if (isUnblockRightClickEnabled) {
+      injectUniversalUnblockStyles();
+      cleanBlockingAttributes();
+    }
+  }, { once: true });
 
   // Observe dynamically created elements to sanitize inline blocking attributes
   try {
-    const blockerObserver = new MutationObserver((mutations) => {
+    blockerObserver = new MutationObserver((mutations) => {
       if (!isUnblockRightClickEnabled) return;
       for (const mutation of mutations) {
         if (mutation.type === 'attributes') {
@@ -409,7 +428,7 @@ declare global {
       } catch {
         // ignore
       }
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key?.toLowerCase() === 's') {
       // User pressed Ctrl+S / Cmd+S (explicit Save As dialog)
       try {
         chrome.runtime.sendMessage({

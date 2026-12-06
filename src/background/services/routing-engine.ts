@@ -96,16 +96,16 @@ function evalCondition(cond: RoutingRuleCondition, ctx: RoutingContext): boolean
       return fieldValue !== condValue;
 
     case 'contains':
-      return fieldValue.includes(condValue);
+      return Boolean(condValue) && fieldValue.includes(condValue);
 
     case 'not_contains':
-      return !fieldValue.includes(condValue);
+      return Boolean(condValue) && !fieldValue.includes(condValue);
 
     case 'starts_with':
-      return fieldValue.startsWith(condValue);
+      return Boolean(condValue) && fieldValue.startsWith(condValue);
 
     case 'ends_with':
-      return fieldValue.endsWith(condValue);
+      return Boolean(condValue) && fieldValue.endsWith(condValue);
 
     case 'in': {
       const items = condValue.split(',').map(v => v.trim().replace(/^\.+/, '')).filter(Boolean);
@@ -118,7 +118,7 @@ function evalCondition(cond: RoutingRuleCondition, ctx: RoutingContext): boolean
     }
 
     case 'regex': {
-      if (!cond.value) return false;
+      if (!cond.value || !cond.value.trim()) return false;
       try {
         const re = new RegExp(cond.value.trim(), 'i');
         return re.test(fieldValue);
@@ -179,23 +179,29 @@ export function expandTokens(template: string, ctx: RoutingContext): string {
     .slice(0, 80)
     .replace(/^_+|_+$/g, '');
 
-  return template
-    .replace(/\{domain\}/g,        ctx.domain)
-    .replace(/\{site\}/g,          site)
-    .replace(/\{subdomain\}/g,     subdomain)
-    .replace(/\{tld\}/g,           tld)
-    .replace(/\{date\}/g,          `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`)
-    .replace(/\{time\}/g,          `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`)
-    .replace(/\{year\}/g,          String(now.getFullYear()))
-    .replace(/\{month\}/g,         pad(now.getMonth() + 1))
-    .replace(/\{day\}/g,           pad(now.getDate()))
-    .replace(/\{quarter\}/g,       quarter)
-    .replace(/\{timestamp\}/g,     String(now.getTime()))
-    .replace(/\{category\}/g,      ctx.categoryFolder)
-    .replace(/\{ext\}/g,           ctx.ext)
-    .replace(/\{original_name\}/g, ctx.stemName)
-    .replace(/\{title\}/g,         safeTitle)
-    .replace(/\{resolution\}/g,    ctx.resolution || '');
+  const tokenMap: Record<string, string> = {
+    domain:        ctx.domain,
+    site,
+    subdomain,
+    tld,
+    date:          `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
+    time:          `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`,
+    year:          String(now.getFullYear()),
+    month:         pad(now.getMonth() + 1),
+    day:           pad(now.getDate()),
+    quarter,
+    timestamp:     String(now.getTime()),
+    category:      ctx.categoryFolder,
+    ext:           ctx.ext,
+    original_name: ctx.stemName,
+    title:         safeTitle,
+    resolution:    ctx.resolution || '',
+  };
+
+  return template.replace(
+    /\{(domain|site|subdomain|tld|date|time|year|month|day|quarter|timestamp|category|ext|original_name|title|resolution)\}/g,
+    (match, key) => (Object.prototype.hasOwnProperty.call(tokenMap, key) ? tokenMap[key] : match)
+  );
 }
 
 // ── Path Cleaner ──────────────────────────────────────────────
@@ -261,8 +267,9 @@ export class RoutingEngine {
 
       // Critical safety: Ensure filename doesn't lose its extension
       if (expandedFilename && ctx.ext) {
-        const extPattern = new RegExp(`\\.${ctx.ext}$`, 'i');
-        if (!extPattern.test(expandedFilename) && !expandedFilename.includes('.')) {
+        const escapedExt = ctx.ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const extPattern = new RegExp(`\\.${escapedExt}$`, 'i');
+        if (!extPattern.test(expandedFilename)) {
           expandedFilename = `${expandedFilename}.${ctx.ext}`;
         }
       }
@@ -276,7 +283,7 @@ export class RoutingEngine {
             .replace(/_{2,}/g, '_')
             .replace(/-{2,}/g, '-')
             .replace(/^[-_]+|[-_]+$/g, '');
-          const extension = expandedFilename.slice(dotIdx + 1);
+          const extension = expandedFilename.slice(dotIdx + 1).replace(/[\\/:*?"<>|]/g, '_');
           expandedFilename = `${stem || ctx.stemName}.${extension}`;
         } else {
           expandedFilename = expandedFilename

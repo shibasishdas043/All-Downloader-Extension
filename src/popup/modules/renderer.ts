@@ -4,7 +4,7 @@
 import { DOWNLOAD_STATE, UI } from '../../shared/constants.js';
 import {
   formatBytes, formatSpeed, formatHumanETA,
-  truncateName, getExtension
+  truncateName, getExtension, escapeHtml, safeCssEscape
 } from '../../shared/utils.js';
 import { getVisualChunks } from '../../shared/chunk-helpers.js';
 import type { DownloadState } from '../../shared/types.js';
@@ -19,7 +19,7 @@ export function togglePopupChunkDrawer(id: string): void {
   } else {
     expandedPopupIds.add(id);
   }
-  const el = $list.querySelector(`.dl-item[data-id="${id}"]`) as HTMLElement | null;
+  const el = $list.querySelector(`.dl-item[data-id="${safeCssEscape(id)}"]`) as HTMLElement | null;
   if (el && downloads[id]) {
     populateItem(el, downloads[id]);
   }
@@ -58,7 +58,7 @@ export function renderDynamicPopupShelves(): void {
 
   for (const [key, data] of shelfCounts.entries()) {
     const isActive = activeShelfFilter === key ? 'active' : '';
-    html += `<button type="button" class="shelf-pill ${isActive}" data-shelf="${key}">${data.icon} ${data.label} (${data.count})</button>`;
+    html += `<button type="button" class="shelf-pill ${isActive}" data-shelf="${escapeHtml(key)}">${escapeHtml(data.icon)} ${escapeHtml(data.label)} (${data.count})</button>`;
   }
 
   container.innerHTML = html;
@@ -106,7 +106,7 @@ export function renderAll(): void {
   let refNode: ChildNode | null = $empty.nextSibling;
 
   for (const dl of sorted) {
-    let el = $list.querySelector(`.dl-item[data-id="${dl.id}"]`) as HTMLElement | null;
+    let el = $list.querySelector(`.dl-item[data-id="${safeCssEscape(dl.id)}"]`) as HTMLElement | null;
 
     if (!el) {
       const node = $tmpl.content.cloneNode(true) as DocumentFragment;
@@ -114,7 +114,7 @@ export function renderAll(): void {
       el.dataset.id = dl.id;
       el.dataset.state = dl.state || dl.status;
       $list.insertBefore(node, refNode);
-      el = $list.querySelector(`.dl-item[data-id="${dl.id}"]`) as HTMLElement;
+      el = $list.querySelector(`.dl-item[data-id="${safeCssEscape(dl.id)}"]`) as HTMLElement;
     } else if (el !== refNode) {
       $list.insertBefore(el, refNode);
     }
@@ -130,7 +130,7 @@ export function renderAll(): void {
 }
 
 export function updateItem(id: string): void {
-  const el = $list.querySelector(`.dl-item[data-id="${id}"]`) as HTMLElement | null;
+  const el = $list.querySelector(`.dl-item[data-id="${safeCssEscape(id)}"]`) as HTMLElement | null;
   if (!el) { renderAll(); return; }
   const dl = downloads[id];
   const oldState = el.dataset.state;
@@ -165,27 +165,27 @@ export function populateItem(el: HTMLElement, dl: any): void {
       if (isDuplicate) {
         // Single unified file badge without duplicate folder icon or redundant pill
         smartRow.innerHTML = `
-          <button type="button" class="popup-file-open-btn popup-folder-jump-btn" data-id="${dl.id}" title="Open file: ${dl.filename || folder || label}">
+          <button type="button" class="popup-file-open-btn popup-folder-jump-btn" data-id="${escapeHtml(dl.id)}" title="Open file: ${escapeHtml(dl.filename || folder || label)}">
             <svg class="file-icon-svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
               <polyline points="14 2 14 8 20 8"/>
             </svg>
-            <span class="pill-text">${folder || label}</span>
+            <span class="pill-text">${escapeHtml(folder || label)}</span>
           </button>
         `;
       } else {
         // Semantic classification and destination file badge
         smartRow.innerHTML = `
-          <button type="button" class="popup-smart-pill popup-file-open-btn" data-id="${dl.id}" title="Classified: ${label} — Click to open file">
-            <span class="pill-icon">${icon}</span>
-            <span class="pill-text">${label}</span>
+          <button type="button" class="popup-smart-pill popup-file-open-btn" data-id="${escapeHtml(dl.id)}" title="Classified: ${escapeHtml(label)} — Click to open file">
+            <span class="pill-icon">${escapeHtml(icon)}</span>
+            <span class="pill-text">${escapeHtml(label)}</span>
           </button>
-          <button type="button" class="popup-file-open-btn popup-folder-jump-btn" data-id="${dl.id}" title="Open file: ${dl.filename || folder}">
+          <button type="button" class="popup-file-open-btn popup-folder-jump-btn" data-id="${escapeHtml(dl.id)}" title="Open file: ${escapeHtml(dl.filename || folder)}">
             <svg class="file-icon-svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
               <polyline points="14 2 14 8 20 8"/>
             </svg>
-            <span class="pill-text">${folder}</span>
+            <span class="pill-text">${escapeHtml(folder)}</span>
           </button>
         `;
       }

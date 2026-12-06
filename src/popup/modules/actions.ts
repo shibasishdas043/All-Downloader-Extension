@@ -1,5 +1,5 @@
 import { MSG, DOWNLOAD_STATE, UI } from '../../shared/constants.js';
-import { isValidUrl } from '../../shared/utils.js';
+import { isValidUrl, safeCssEscape } from '../../shared/utils.js';
 import { streamChunksToDisk } from '../../shared/direct-saver.js';
 import { getChunkCount } from '../../background/storage.js';
 import { sendMsg } from './api.js';
@@ -43,7 +43,7 @@ export async function cancelDl(id: string): Promise<void> {
 
 export async function deleteDl(id: string): Promise<void> {
   delete downloads[id];
-  $list.querySelector(`.dl-item[data-id="${id}"]`)?.remove();
+  $list.querySelector(`.dl-item[data-id="${safeCssEscape(id)}"]`)?.remove();
   const remaining = getAllDownloads()
     .sort((a: any, b: any) => b.createdAt - a.createdAt)
     .slice(0, UI.POPUP_MAX_VISIBLE);
@@ -78,7 +78,10 @@ export async function openFile(id: string): Promise<void> {
 
   const tryOpenChromeId = (chromeId: number): boolean => {
     try {
-      chrome.downloads.open(chromeId);
+      const p: any = chrome.downloads.open(chromeId);
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => chrome.downloads.show?.(chromeId));
+      }
       if (chrome.runtime.lastError) {
         return false;
       }
@@ -104,25 +107,20 @@ export async function openFile(id: string): Promise<void> {
       chrome.downloads.search(
         { limit: 30, orderBy: ['-startTime'] },
         (results) => {
-          if (!results || results.length === 0) {
+          if (chrome.runtime?.lastError || !results || results.length === 0) {
             showInFolder(id);
             return;
           }
 
           const match = results.find(r =>
             (dl.chromeDownloadId && r.id === dl.chromeDownloadId) ||
-            (r.filename && r.filename.endsWith(safeBase)) ||
+            (safeBase && r.filename && (r.filename.endsWith('/' + safeBase) || r.filename.endsWith('\\' + safeBase) || r.filename === safeBase)) ||
             (r.url && (r.url === dl.url || r.finalUrl === dl.url))
-          ) || results[0];
+          );
 
           if (match) {
             dl.chromeDownloadId = match.id;
-            try {
-              chrome.downloads.open(match.id);
-              if (chrome.runtime.lastError) {
-                chrome.downloads.show(match.id);
-              }
-            } catch {
+            if (!tryOpenChromeId(match.id)) {
               chrome.downloads.show(match.id);
             }
           } else {
@@ -209,7 +207,7 @@ export async function saveDlToDisk(id: string): Promise<void> {
     return;
   }
 
-  const itemEl = $list.querySelector(`.dl-item[data-id="${id}"]`) as HTMLElement | null;
+  const itemEl = $list.querySelector(`.dl-item[data-id="${safeCssEscape(id)}"]`) as HTMLElement | null;
   const btn = itemEl?.querySelector('.ctrl-save-disk') as HTMLButtonElement | null;
   if (btn) {
     btn.classList.add('loading');

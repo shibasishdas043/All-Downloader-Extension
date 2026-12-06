@@ -89,6 +89,7 @@ export interface DownloadItem {
   chunks?: ChunkInfo[];
   segments?: any[];
   totalChunks?: number;
+  generation?: string;
   hashExpected?: string | null;
   hashActual?: string | null;
   hashVerified?: boolean | null;

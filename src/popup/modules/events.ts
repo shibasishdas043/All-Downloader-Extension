@@ -9,7 +9,8 @@ import {
   showInFolder, openFile, retryDl, pauseAll,
   startManualDownload, openDashboard, saveDlToDisk
 } from './actions.js';
-import { renderAll, updateItem, updateStatusBar, togglePopupChunkDrawer } from './renderer.js';
+import { renderAll, updateItem, updateStatusBar, togglePopupChunkDrawer, expandedPopupIds } from './renderer.js';
+import { safeCssEscape } from '../../shared/utils.js';
 import { sendMsg } from './api.js';
 
 export function bindEvents(): void {
@@ -125,6 +126,7 @@ export function handleSWMessage(msg: any): void {
 
     case MSG.DOWNLOAD_RESUMED:
       if (downloads[msg.id]) {
+        (downloads[msg.id] as any).autoReconnecting = false;
         if (msg.download) {
           Object.assign(downloads[msg.id], msg.download);
         }
@@ -142,6 +144,9 @@ export function handleSWMessage(msg: any): void {
     case MSG.DOWNLOAD_AUTO_RETRY:
       if (downloads[msg.id]) {
         (downloads[msg.id] as any).autoReconnecting = true;
+        downloads[msg.id].state = DOWNLOAD_STATE.PAUSED;
+        downloads[msg.id].status = DOWNLOAD_STATE.PAUSED;
+        downloads[msg.id].speed = 0;
         downloads[msg.id].errorMessage = msg.errorMessage || `Connection lost — reconnecting (${msg.attempt}/5)…`;
         updateItem(msg.id);
         updateStatusBar();
@@ -152,23 +157,21 @@ export function handleSWMessage(msg: any): void {
       if (downloads[msg.id]) {
         (downloads[msg.id] as any).autoReconnecting = false;
         const curState = downloads[msg.id].state || downloads[msg.id].status;
-        if ([DOWNLOAD_STATE.CANCELLED, DOWNLOAD_STATE.COMPLETED, DOWNLOAD_STATE.PAUSED].includes(curState)) {
+        if ([DOWNLOAD_STATE.CANCELLED, DOWNLOAD_STATE.COMPLETED, DOWNLOAD_STATE.PAUSED, DOWNLOAD_STATE.ERROR].includes(curState)) {
           return;
         }
-        const nextState = (msg.state === DOWNLOAD_STATE.MERGING)
-          ? DOWNLOAD_STATE.MERGING
-          : DOWNLOAD_STATE.DOWNLOADING;
+        const nextState = msg.state || DOWNLOAD_STATE.DOWNLOADING;
         Object.assign(downloads[msg.id], {
-          state:         nextState,
-          status:        nextState,
-          received:      msg.received,
-          receivedBytes: msg.received,
-          total:         msg.total,
-          filesize:      msg.total,
-          percent:       msg.percent,
-          progress:      msg.percent,
-          speed:         msg.speed,
-          eta:           msg.eta,
+          state:  nextState,
+          status: nextState,
+          ...(msg.received !== undefined ? { received: msg.received, receivedBytes: msg.received } : {}),
+          ...(msg.total !== undefined ? { total: msg.total, filesize: msg.total } : {}),
+          ...(msg.percent !== undefined ? { percent: msg.percent, progress: msg.percent } : {}),
+          ...(msg.speed !== undefined ? { speed: msg.speed } : {}),
+          ...(msg.eta !== undefined ? { eta: msg.eta } : {}),
+          ...(msg.filename ? { filename: msg.filename } : {}),
+          ...(msg.category ? { category: msg.category } : {}),
+          ...(msg.mimeType !== undefined ? { mimeType: msg.mimeType } : {}),
           ...(msg.segments ? { segments: msg.segments } : {}),
           ...(msg.totalChunks ? { totalChunks: msg.totalChunks } : {}),
         });
@@ -182,6 +185,7 @@ export function handleSWMessage(msg: any): void {
     case MSG.DOWNLOAD_CANCELLED:
     case MSG.DOWNLOAD_ERROR:
       if (downloads[msg.id]) {
+        (downloads[msg.id] as any).autoReconnecting = false;
         if (msg.isReadyToSave !== undefined) {
           downloads[msg.id].isReadyToSave = msg.isReadyToSave;
         }
@@ -192,6 +196,8 @@ export function handleSWMessage(msg: any): void {
           downloads[msg.id].state = DOWNLOAD_STATE.COMPLETED;
           downloads[msg.id].status = DOWNLOAD_STATE.COMPLETED;
           downloads[msg.id].isReadyToSave = false;
+          downloads[msg.id].speed = 0;
+          downloads[msg.id].eta = 0;
           const sz = msg.total || msg.filesize || msg.received || msg.receivedBytes;
           if (sz) {
             downloads[msg.id].total = sz;
@@ -206,6 +212,9 @@ export function handleSWMessage(msg: any): void {
         if (msg.type === MSG.DOWNLOAD_PAUSED) {
           downloads[msg.id].state = DOWNLOAD_STATE.PAUSED;
           downloads[msg.id].status = DOWNLOAD_STATE.PAUSED;
+          downloads[msg.id].speed = 0;
+          downloads[msg.id].eta = null;
+          if (msg.errorMessage) downloads[msg.id].errorMessage = msg.errorMessage;
           if (msg.isReadyToSave) {
             downloads[msg.id].percent = 100;
             downloads[msg.id].progress = 100;
@@ -214,10 +223,15 @@ export function handleSWMessage(msg: any): void {
         if (msg.type === MSG.DOWNLOAD_CANCELLED) {
           downloads[msg.id].state = DOWNLOAD_STATE.CANCELLED;
           downloads[msg.id].status = DOWNLOAD_STATE.CANCELLED;
+          downloads[msg.id].isReadyToSave = false;
+          downloads[msg.id].speed = 0;
+          downloads[msg.id].eta = null;
         }
         if (msg.type === MSG.DOWNLOAD_ERROR) {
           downloads[msg.id].state = DOWNLOAD_STATE.ERROR;
           downloads[msg.id].status = DOWNLOAD_STATE.ERROR;
+          downloads[msg.id].speed = 0;
+          downloads[msg.id].eta = null;
           downloads[msg.id].error = msg.error;
           downloads[msg.id].errorMessage = msg.error;
         }
@@ -229,12 +243,9 @@ export function handleSWMessage(msg: any): void {
     case MSG.DOWNLOAD_DELETED:
       if (downloads[msg.id]) {
         delete downloads[msg.id];
-        $list.querySelector(`.dl-item[data-id="${msg.id}"]`)?.remove();
-        const remaining = getAllDownloads()
-          .sort((a: any, b: any) => b.createdAt - a.createdAt)
-          .slice(0, UI.POPUP_MAX_VISIBLE);
-        if ($empty) $empty.style.display = remaining.length === 0 ? 'flex' : 'none';
-        updateStatusBar();
+        expandedPopupIds.delete(msg.id);
+        $list.querySelector(`.dl-item[data-id="${safeCssEscape(msg.id)}"]`)?.remove();
+        renderAll();
       }
       break;
 
@@ -251,11 +262,11 @@ export function handleSWMessage(msg: any): void {
         ].includes(st as any) && !dl.isReadyToSave;
         if (!isActive) {
           delete downloads[id];
-          $list.querySelector(`.dl-item[data-id="${id}"]`)?.remove();
+          expandedPopupIds.delete(id);
+          $list.querySelector(`.dl-item[data-id="${safeCssEscape(id)}"]`)?.remove();
         }
       }
       renderAll();
-      updateStatusBar();
       break;
   }
 }

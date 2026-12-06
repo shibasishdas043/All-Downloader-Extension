@@ -45,7 +45,11 @@ export function renderHistory(): void {
     if (state.histSortCol === 'file') {
       cmp = (a.filename || '').localeCompare(b.filename || '', undefined, { numeric: true, sensitivity: 'base' });
     } else if (state.histSortCol === 'size') {
-      cmp = (a.total || a.received || 0) - (b.total || b.received || 0);
+      const totA = a.total || a.filesize || a.fileSize || 0;
+      const totB = b.total || b.filesize || b.fileSize || 0;
+      const szA = totA > 0 ? totA : (a.received || a.receivedBytes || 0);
+      const szB = totB > 0 ? totB : (b.received || b.receivedBytes || 0);
+      cmp = szA - szB;
     } else if (state.histSortCol === 'category') {
       const catA = (a.category || detectCategory(a.filename, (a as any).mimeType) || '').toLowerCase();
       const catB = (b.category || detectCategory(b.filename, (b as any).mimeType) || '').toLowerCase();
@@ -136,13 +140,13 @@ export function renderHistory(): void {
       <td class="col-hist-actions">
         <div class="row-actions">
           ${(dl.state || dl.status) === DOWNLOAD_STATE.COMPLETED ? `
-          <button class="row-btn row-btn-folder" data-hist-act="open" data-id="${dl.id}" title="Open folder">
+          <button class="row-btn row-btn-folder" data-hist-act="open" data-id="${escHtml(dl.id)}" title="Open folder">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           </button>` : ''}
-          <button class="row-btn row-btn-retry" data-hist-act="retry" data-id="${dl.id}" title="Re-download">
+          <button class="row-btn row-btn-retry" data-hist-act="retry" data-id="${escHtml(dl.id)}" title="Re-download">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.19"/></svg>
           </button>
-          <button class="row-btn row-btn-delete danger" data-hist-act="delete" data-id="${dl.id}" title="Remove from history">
+          <button class="row-btn row-btn-delete danger" data-hist-act="delete" data-id="${escHtml(dl.id)}" title="Remove from history">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
           </button>
         </div>

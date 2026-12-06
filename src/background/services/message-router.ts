@@ -7,6 +7,7 @@ import {
   loadSettings, saveSettings, clearHistory, pruneOrphanChunks
 } from '../storage.js';
 import { pauseDownload, cancelDownload } from '../download-engine.js';
+import { generateId } from '../../shared/utils.js';
 import type { DownloadState, ExtensionSettings } from '../../shared/types.js';
 import type { DownloadCoordinator } from './download-coordinator.js';
 import { openDashboard, broadcastMessage, updateBadge } from './badge-manager.js';
@@ -38,10 +39,13 @@ export async function handleMessage(
     case MSG.START_QUEUED_NOW: {
       const dl = await getDownload(msg.id);
       if (!dl) return { ok: false };
-      coordinator.queue.remove(msg.id);
+      const st = dl.status || (dl as any).state;
+      if (st !== DOWNLOAD_STATE.QUEUED && st !== DOWNLOAD_STATE.PAUSED) {
+        return { ok: false };
+      }
       coordinator.queue.markRunning(msg.id);
       broadcastMessage({ type: MSG.DOWNLOAD_RESUMED, id: msg.id });
-      await coordinator.executeDownload(msg.id);
+      void coordinator.executeDownload(msg.id);
       return { ok: true, queueOrder: coordinator.queue.getStatus().queue };
     }
 
@@ -90,14 +94,20 @@ export async function handleMessage(
 
     case MSG.RESUME_DOWNLOAD: {
       if (coordinator.isStreamDownload(msg.id)) {
-        await coordinator.resumeStreamDownload(msg.id);
-        return { ok: true };
+        const resumed = await coordinator.resumeStreamDownload(msg.id);
+        if (resumed) return { ok: true };
       }
       const dl = await getDownload(msg.id);
       const state = dl?.status || (dl as any)?.state;
       if (!dl || (state !== DOWNLOAD_STATE.PAUSED && state !== DOWNLOAD_STATE.QUEUED)) return { ok: false };
+      coordinator.autoRetryBudget.delete(msg.id);
+      if (typeof chrome !== 'undefined' && chrome.alarms) {
+        chrome.alarms.clear(`adl_retry_${msg.id}`);
+      }
       const nextState = coordinator.queue.hasFreeSlot() ? DOWNLOAD_STATE.CONNECTING : DOWNLOAD_STATE.QUEUED;
-      const updated = await coordinator.updateState(msg.id, nextState as DownloadState);
+      const updated = await coordinator.updateState(msg.id, nextState as DownloadState, {
+        autoReconnecting: false,
+      } as any);
       coordinator.queue.enqueue(msg.id);
       broadcastMessage({ type: MSG.DOWNLOAD_RESUMED, id: msg.id, download: updated });
       return { ok: true };
@@ -144,7 +154,8 @@ export async function handleMessage(
       if (!dl) return { ok: false };
       const nextState = coordinator.queue.hasFreeSlot() ? DOWNLOAD_STATE.CONNECTING : DOWNLOAD_STATE.QUEUED;
 
-      if ((dl as any).isReadyToSave || (dl.receivedBytes && dl.filesize && dl.receivedBytes >= dl.filesize)) {
+      const hashFailed = dl.hashVerified === false || (dl.error || '').includes('SHA-256');
+      if (!hashFailed && ((dl as any).isReadyToSave || (dl.receivedBytes && dl.filesize && dl.receivedBytes >= dl.filesize))) {
         // Chunks are already 100% saved in storage! Do not wipe received bytes to 0!
         const updated = await coordinator.updateState(msg.id, nextState as DownloadState, {
           errorMessage: null,
@@ -157,13 +168,20 @@ export async function handleMessage(
         return { ok: true };
       }
 
+      // Purge any leftover chunks from the failed attempt and assign a new generation ID
+      await cancelDownload(msg.id);
+
       const updated = await coordinator.updateState(msg.id, nextState as DownloadState, {
+        generation: generateId(),
         errorMessage: null,
         error: null,
         receivedBytes: 0,
         received: 0,
         progress: 0,
         percent: 0,
+        totalChunks: undefined,
+        chunkCount: undefined,
+        segments: undefined,
         speed: 0,
         eta: null,
       } as any);
@@ -174,10 +192,6 @@ export async function handleMessage(
 
     case MSG.DELETE_DOWNLOAD: {
       coordinator.queue.remove(msg.id);
-      coordinator.downloadCache.delete(msg.id);
-      await deleteDownload(msg.id);
-      updateBadge(coordinator.downloadCache.values());
-      broadcastMessage({ type: MSG.DOWNLOAD_DELETED, id: msg.id });
       try {
         await cancelDownload(msg.id);
       } catch (err) {
@@ -185,6 +199,10 @@ export async function handleMessage(
       } finally {
         coordinator.cleanupPending(msg.id);
       }
+      coordinator.downloadCache.delete(msg.id);
+      await deleteDownload(msg.id);
+      updateBadge(coordinator.downloadCache.values());
+      broadcastMessage({ type: MSG.DOWNLOAD_DELETED, id: msg.id });
       return { ok: true };
     }
 

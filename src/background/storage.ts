@@ -308,22 +308,57 @@ function openIDB(): Promise<IDBDatabase | null> {
   return cachedDbPromise;
 }
 
-/** Save a chunk (Blob or ArrayBuffer) with downloadId index metadata. */
-export async function saveChunk(downloadId: string, chunkIndex: number, chunk: ArrayBuffer | Blob): Promise<void> {
+export interface ChunkMetadata {
+  generation?: string;
+  start?: number;
+  end?: number;
+  etag?: string | null;
+  lastModified?: string | null;
+  totalSize?: number;
+}
+
+export interface StoredChunkRecord extends ChunkMetadata {
+  key: string;
+  downloadId: string;
+  chunkIndex: number;
+  buffer: ArrayBuffer | Blob;
+}
+
+/** Save a chunk (Blob or ArrayBuffer) with downloadId index and integrity metadata. */
+export async function saveChunk(
+  downloadId: string,
+  chunkIndex: number,
+  chunk: ArrayBuffer | Blob,
+  meta?: ChunkMetadata
+): Promise<void> {
   const db  = await openIDB();
   if (!db) return;
   const key = `${downloadId}_${chunkIndex}`;
   return new Promise((resolve, reject) => {
     const tx    = db.transaction(IDB_STORE, 'readwrite');
     const store = tx.objectStore(IDB_STORE);
-    const req   = store.put({ key, downloadId, chunkIndex, buffer: chunk });
+    const record: StoredChunkRecord = {
+      key,
+      downloadId,
+      chunkIndex,
+      buffer: chunk,
+      ...(meta ? {
+        generation: meta.generation,
+        start: meta.start,
+        end: meta.end,
+        etag: meta.etag,
+        lastModified: meta.lastModified,
+        totalSize: meta.totalSize,
+      } : {}),
+    };
+    const req   = store.put(record);
     req.onsuccess = () => resolve();
     req.onerror   = (e) => reject((e.target as IDBRequest).error);
   });
 }
 
-/** Load a chunk (ArrayBuffer or Blob). */
-export async function loadChunk(downloadId: string, chunkIndex: number): Promise<ArrayBuffer | Blob | null> {
+/** Load a chunk record with its integrity metadata. */
+export async function loadChunkRecord(downloadId: string, chunkIndex: number): Promise<StoredChunkRecord | null> {
   const db  = await openIDB();
   if (!db) return null;
   const key = `${downloadId}_${chunkIndex}`;
@@ -333,10 +368,31 @@ export async function loadChunk(downloadId: string, chunkIndex: number): Promise
     const req   = store.get(key);
     req.onsuccess = (e) => {
       const res = (e.target as IDBRequest).result;
-      resolve(res?.buffer || res?.blob || null);
+      if (!res || (!res.buffer && !res.blob)) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        key: res.key || key,
+        downloadId: res.downloadId || downloadId,
+        chunkIndex: res.chunkIndex ?? chunkIndex,
+        buffer: res.buffer || res.blob,
+        generation: res.generation,
+        start: res.start,
+        end: res.end,
+        etag: res.etag,
+        lastModified: res.lastModified,
+        totalSize: res.totalSize,
+      });
     };
     req.onerror   = (e) => reject((e.target as IDBRequest).error);
   });
+}
+
+/** Load a chunk (ArrayBuffer or Blob). */
+export async function loadChunk(downloadId: string, chunkIndex: number): Promise<ArrayBuffer | Blob | null> {
+  const rec = await loadChunkRecord(downloadId, chunkIndex);
+  return rec ? rec.buffer : null;
 }
 
 /** Load all chunks in sequential order using a single batch transaction. */
@@ -465,6 +521,12 @@ export async function pruneOrphanChunks(activeDownloads?: Record<string, Downloa
     const st = dl.status || (dl as any).state;
     if (['downloading', 'queued', 'connecting', 'merging', 'verifying'].includes(st) && !dl.isReadyToSave) {
       validRetainedIds.add(id);
+    } else if (st === 'paused' && !dl.isReadyToSave) {
+      // Preserve paused downloads across SW restarts so resume never loses downloaded segments
+      const pausedSince = dl.startedAt || dl.createdAt || now;
+      if (now - pausedSince < 7 * 24 * 60 * 60 * 1000) {
+        validRetainedIds.add(id);
+      }
     } else if (dl.isReadyToSave) {
       const preservedAt = (dl as any).preservedAt || dl.completedAt || dl.createdAt || 0;
       if (now - preservedAt < MAX_RETENTION_MS) {

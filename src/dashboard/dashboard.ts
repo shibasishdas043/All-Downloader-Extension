@@ -72,20 +72,26 @@ export function handleSWMessage(msg: any): void {
       if (!msg.download.status && msg.download.state) msg.download.status = msg.download.state;
       state.downloads[msg.download.id] = msg.download;
       if (state.currentView === 'downloads') renderDownloadsTable();
+      if (state.currentView === 'queue') renderQueue();
+      if (state.currentView === 'stats') renderStats();
       updateSidebarStats();
       updateBadges();
       break;
 
     case MSG.DOWNLOAD_RESUMED:
       if (state.downloads[msg.id]) {
+        (state.downloads[msg.id] as any).autoReconnecting = false;
         if (msg.download) Object.assign(state.downloads[msg.id], msg.download);
-        if (state.downloads[msg.id].state !== DOWNLOAD_STATE.QUEUED) {
+        if (state.downloads[msg.id].state !== DOWNLOAD_STATE.QUEUED && state.downloads[msg.id].state !== DOWNLOAD_STATE.DOWNLOADING) {
           state.downloads[msg.id].state = DOWNLOAD_STATE.CONNECTING;
           state.downloads[msg.id].status = DOWNLOAD_STATE.CONNECTING;
         }
         state.downloads[msg.id].error = null;
         state.downloads[msg.id].errorMessage = null;
         updateTableRowState(msg.id);
+        if (state.currentView === 'queue') renderQueue();
+        if (state.currentView === 'history') renderHistory();
+        if (state.currentView === 'stats') renderStats();
         updateSidebarStats();
         updateBadges();
       }
@@ -94,12 +100,15 @@ export function handleSWMessage(msg: any): void {
     case MSG.DOWNLOAD_AUTO_RETRY:
       if (state.downloads[msg.id]) {
         (state.downloads[msg.id] as any).autoReconnecting = true;
+        state.downloads[msg.id].state = DOWNLOAD_STATE.PAUSED;
+        state.downloads[msg.id].status = DOWNLOAD_STATE.PAUSED;
+        state.downloads[msg.id].speed = 0;
         state.downloads[msg.id].errorMessage = msg.errorMessage || `Connection lost — reconnecting (${msg.attempt}/5)…`;
         if (state.currentView === 'downloads') {
           updateTableRowState(msg.id);
-          updateSidebarStats();
-          updateBadges();
         }
+        updateSidebarStats();
+        updateBadges();
       }
       break;
 
@@ -107,28 +116,50 @@ export function handleSWMessage(msg: any): void {
       if (!state.downloads[msg.id]) {
         state.downloads[msg.id] = {
           id: msg.id,
+          filename: msg.filename || 'download',
+          url: msg.url || '',
+          createdAt: Date.now(),
           state: msg.state || DOWNLOAD_STATE.DOWNLOADING,
           status: msg.state || DOWNLOAD_STATE.DOWNLOADING,
-          received: msg.received, total: msg.total,
-          percent: msg.percent, speed: msg.speed, eta: msg.eta,
+          received: msg.received ?? 0,
+          receivedBytes: msg.received ?? 0,
+          total: msg.total ?? 0,
+          filesize: msg.total ?? 0,
+          percent: msg.percent ?? 0,
+          progress: msg.percent ?? 0,
+          speed: msg.speed ?? 0,
+          eta: msg.eta ?? null,
+          ...(msg.category ? { category: msg.category } : {}),
+          ...(msg.mimeType !== undefined ? { mimeType: msg.mimeType } : {}),
           ...(msg.segments ? { segments: msg.segments } : {}),
           ...(msg.totalChunks ? { totalChunks: msg.totalChunks } : {}),
         };
         if (state.currentView === 'downloads') renderDownloadsTable();
       } else {
+        const curState = state.downloads[msg.id].state || state.downloads[msg.id].status;
+        if ([DOWNLOAD_STATE.PAUSED, DOWNLOAD_STATE.CANCELLED, DOWNLOAD_STATE.COMPLETED, DOWNLOAD_STATE.ERROR].includes(curState)) {
+          break;
+        }
         (state.downloads[msg.id] as any).autoReconnecting = false;
-        const prevState = state.downloads[msg.id].state;
+        const prevState = curState;
         const nextState = msg.state || DOWNLOAD_STATE.DOWNLOADING;
         Object.assign(state.downloads[msg.id], {
           state: nextState,
           status: nextState,
-          received: msg.received, total: msg.total,
-          percent: msg.percent, speed: msg.speed, eta: msg.eta,
+          ...(msg.received !== undefined ? { received: msg.received, receivedBytes: msg.received } : {}),
+          ...(msg.total !== undefined ? { total: msg.total, filesize: msg.total } : {}),
+          ...(msg.percent !== undefined ? { percent: msg.percent, progress: msg.percent } : {}),
+          ...(msg.speed !== undefined ? { speed: msg.speed } : {}),
+          ...(msg.eta !== undefined ? { eta: msg.eta } : {}),
+          ...(msg.filename ? { filename: msg.filename } : {}),
+          ...(msg.category ? { category: msg.category } : {}),
+          ...(msg.mimeType !== undefined ? { mimeType: msg.mimeType } : {}),
           ...(msg.segments ? { segments: msg.segments } : {}),
           ...(msg.totalChunks ? { totalChunks: msg.totalChunks } : {}),
         });
-        if (prevState !== nextState && state.currentView === 'downloads') {
-          updateTableRowState(msg.id);
+        if (prevState !== nextState) {
+          if (state.currentView === 'downloads') updateTableRowState(msg.id);
+          if (state.currentView === 'queue') renderQueue();
           updateSidebarStats();
           updateBadges();
         }
@@ -141,9 +172,19 @@ export function handleSWMessage(msg: any): void {
     case MSG.DOWNLOAD_CANCELLED:
     case MSG.DOWNLOAD_ERROR:
       if (state.downloads[msg.id]) {
+        (state.downloads[msg.id] as any).autoReconnecting = false;
+        if (msg.isReadyToSave !== undefined) {
+          state.downloads[msg.id].isReadyToSave = msg.isReadyToSave;
+        }
+        if (msg.download) {
+          Object.assign(state.downloads[msg.id], msg.download);
+        }
         if (msg.type === MSG.DOWNLOAD_COMPLETED) {
           state.downloads[msg.id].state = DOWNLOAD_STATE.COMPLETED;
           state.downloads[msg.id].status = DOWNLOAD_STATE.COMPLETED;
+          state.downloads[msg.id].isReadyToSave = false;
+          state.downloads[msg.id].speed = 0;
+          state.downloads[msg.id].eta = 0;
           const sz = msg.total || msg.filesize || msg.received || msg.receivedBytes;
           if (sz) {
             state.downloads[msg.id].total = sz;
@@ -154,21 +195,36 @@ export function handleSWMessage(msg: any): void {
           if (msg.filename) {
             state.downloads[msg.id].filename = msg.filename;
           }
-          if (msg.download) {
-            Object.assign(state.downloads[msg.id], msg.download);
+        }
+        if (msg.type === MSG.DOWNLOAD_PAUSED) {
+          state.downloads[msg.id].state = DOWNLOAD_STATE.PAUSED;
+          state.downloads[msg.id].status = DOWNLOAD_STATE.PAUSED;
+          state.downloads[msg.id].speed = 0;
+          state.downloads[msg.id].eta = null;
+          if (msg.errorMessage || msg.error) {
+            state.downloads[msg.id].errorMessage = msg.errorMessage || msg.error;
+          }
+          if (msg.isReadyToSave) {
+            state.downloads[msg.id].percent = 100;
+            state.downloads[msg.id].progress = 100;
           }
         }
-        if (msg.type === MSG.DOWNLOAD_PAUSED) state.downloads[msg.id].state = DOWNLOAD_STATE.PAUSED;
         if (msg.type === MSG.DOWNLOAD_CANCELLED) {
           state.downloads[msg.id].state = DOWNLOAD_STATE.CANCELLED;
+          state.downloads[msg.id].status = DOWNLOAD_STATE.CANCELLED;
+          state.downloads[msg.id].isReadyToSave = false;
           state.downloads[msg.id].speed = 0;
           state.downloads[msg.id].eta = 0;
         }
         if (msg.type === MSG.DOWNLOAD_ERROR) {
           state.downloads[msg.id].state = DOWNLOAD_STATE.ERROR;
+          state.downloads[msg.id].status = DOWNLOAD_STATE.ERROR;
           state.downloads[msg.id].speed = 0;
           state.downloads[msg.id].eta = 0;
-          if (msg.error) state.downloads[msg.id].error = msg.error;
+          if (msg.error) {
+            state.downloads[msg.id].error = msg.error;
+            state.downloads[msg.id].errorMessage = msg.error;
+          }
         }
         updateTableRowState(msg.id);
         updateSidebarStats();

@@ -38,6 +38,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type === MSG.OFFSCREEN_TRIGGER_CLICK) {
     try {
+      if (typeof message.blobUrl !== 'string' || !message.blobUrl.startsWith('blob:') || !message.filename) {
+        sendResponse({ success: false, error: 'Invalid blobUrl or filename' });
+        return false;
+      }
       const a = document.createElement('a');
       a.href = message.blobUrl;
       a.download = message.filename;
@@ -99,8 +103,9 @@ async function handleCreateBlobUrl(params: {
   chunkCount: number;
   mimeType?: string;
   verifyHash?: boolean;
+  expectedSize?: number;
 }): Promise<{ success: boolean; blobUrl: string; size: number; sha256?: string }> {
-  const { downloadId, chunkCount, mimeType, verifyHash } = params;
+  const { downloadId, chunkCount, mimeType, verifyHash, expectedSize } = params;
 
   if (!downloadId || chunkCount <= 0) {
     throw new Error(`Invalid downloadId (${downloadId}) or chunkCount (${chunkCount})`);
@@ -109,7 +114,11 @@ async function handleCreateBlobUrl(params: {
   // 1. Retrieve chunk Blobs directly from IndexedDB (disk-backed BLOB handles)
   const chunks = await loadAllChunks(downloadId, chunkCount);
 
-  for (let i = 0; i < chunks.length; i++) {
+  if (chunks.length !== chunkCount) {
+    throw new Error(`Missing chunks for download ${downloadId}: expected ${chunkCount}, loaded ${chunks.length}`);
+  }
+
+  for (let i = 0; i < chunkCount; i++) {
     if (!chunks[i]) {
       throw new Error(`Missing segment ${i} for download ${downloadId}`);
     }
@@ -126,6 +135,12 @@ async function handleCreateBlobUrl(params: {
   // on large files (2+ GB) because the entire file stays pinned in the renderer.
   chunks.length = 0;
 
+  if (expectedSize && expectedSize > 0 && compositeBlob.size !== expectedSize) {
+    throw new Error(
+      `Assembled size mismatch for ${downloadId}: got ${compositeBlob.size} bytes, expected ${expectedSize} bytes`
+    );
+  }
+
   // 3. Compute SHA-256 checksum if integrity verification is requested
   let sha256: string | undefined;
   if (verifyHash) {
@@ -133,6 +148,14 @@ async function handleCreateBlobUrl(params: {
   }
 
   // 4. Create native blob: URL
+  // Revoke any previous stale Blob URL retained for this same downloadId before creating a new one
+  for (const [oldUrl, rec] of activeBlobUrls.entries()) {
+    if (rec.downloadId === downloadId) {
+      try { URL.revokeObjectURL(oldUrl); } catch {}
+      activeBlobUrls.delete(oldUrl);
+    }
+  }
+
   // Retain compositeBlob in activeBlobUrls until explicit revocation (REVOKE_BLOB_URL)
   // to prevent premature GC invalidation of slice descriptors while Chrome streams to disk.
   const blobUrl = URL.createObjectURL(compositeBlob);

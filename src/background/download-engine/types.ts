@@ -72,6 +72,7 @@ export interface ChunkedDownloadParams {
 export interface SegmentFetchParams {
   download: DownloadItem;
   seg: SegmentDescriptor;
+  totalSize?: number;
   controller: AbortController;
   throttle: (bytes: number, signal?: AbortSignal) => Promise<void>;
   progress: ProgressState;

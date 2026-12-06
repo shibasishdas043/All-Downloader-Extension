@@ -4,7 +4,7 @@
 import { DOWNLOAD_STATE, MSG } from '../../../shared/constants.js';
 import {
   formatBytes, formatSpeed, formatHumanETA,
-  truncateName, getExtension
+  truncateName, getExtension, safeCssEscape
 } from '../../../shared/utils.js';
 import { renderChunkDrawerHtml } from '../../../shared/chunk-helpers.js';
 import { streamChunksToDisk } from '../../../shared/direct-saver.js';
@@ -95,7 +95,7 @@ export function flushProgressUpdates(): void {
       const nextTr = refs.tr.nextElementSibling;
       const drawerTr = (nextTr && nextTr.classList.contains('chunk-drawer-tr') && (nextTr as HTMLElement).dataset.forId === id)
         ? (nextTr as HTMLTableRowElement)
-        : document.querySelector(`tr.chunk-drawer-tr[data-for-id="${id}"]`) as HTMLTableRowElement | null;
+        : document.querySelector(`tr.chunk-drawer-tr[data-for-id="${safeCssEscape(id)}"]`) as HTMLTableRowElement | null;
       if (drawerTr && drawerTr.firstElementChild) {
         drawerTr.firstElementChild.innerHTML = renderChunkDrawerHtml(dl);
       }
@@ -128,7 +128,7 @@ export function buildStateBadge(dlState: string, dl?: any): string {
     [DOWNLOAD_STATE.MERGING]:     'Saving',
     [DOWNLOAD_STATE.VERIFYING]:   'Verifying',
   };
-  return `<span class="status-badge ${dlState}"><span class="status-dot"></span>${labels[dlState] || dlState}</span>`;
+  return `<span class="status-badge ${escHtml(dlState)}"><span class="status-dot"></span>${escHtml(labels[dlState] || dlState)}</span>`;
 }
 
 export function buildRowActions(dl: any): string {
@@ -149,7 +149,7 @@ export function buildRowActions(dl: any): string {
 
   let html = '';
   if (isReadyToSave) {
-    html += `<button class="row-btn row-btn-save-disk" data-act="save-disk" data-id="${dl.id}" title="Save to disk">
+    html += `<button class="row-btn row-btn-save-disk" data-act="save-disk" data-id="${escHtml(dl.id)}" title="Save to disk">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
         <polyline points="17 21 17 13 7 13 7 21"/>
@@ -159,34 +159,34 @@ export function buildRowActions(dl: any): string {
     </button>`;
   }
   if (isActive) {
-    html += `<button class="row-btn row-btn-pause" data-act="pause" data-id="${dl.id}" title="Pause">
+    html += `<button class="row-btn row-btn-pause" data-act="pause" data-id="${escHtml(dl.id)}" title="Pause">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
     </button>`;
   }
   if (isPaused) {
-    html += `<button class="row-btn row-btn-resume" data-act="resume" data-id="${dl.id}" title="${dl.state === DOWNLOAD_STATE.QUEUED ? 'Start' : 'Resume'}">
+    html += `<button class="row-btn row-btn-resume" data-act="resume" data-id="${escHtml(dl.id)}" title="${dl.state === DOWNLOAD_STATE.QUEUED ? 'Start' : 'Resume'}">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5,3 19,12 5,21"/></svg>
     </button>`;
   }
   if (isDone) {
-    html += `<button class="row-btn row-btn-folder" data-act="open" data-id="${dl.id}" title="Open folder">
+    html += `<button class="row-btn row-btn-folder" data-act="open" data-id="${escHtml(dl.id)}" title="Open folder">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
     </button>`;
-    html += `<button class="row-btn row-btn-retry" data-act="retry" data-id="${dl.id}" title="Re-download">
+    html += `<button class="row-btn row-btn-retry" data-act="retry" data-id="${escHtml(dl.id)}" title="Re-download">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.19"/></svg>
     </button>`;
   }
   if (isError) {
-    html += `<button class="row-btn row-btn-retry" data-act="retry" data-id="${dl.id}" title="Re-download">
+    html += `<button class="row-btn row-btn-retry" data-act="retry" data-id="${escHtml(dl.id)}" title="Re-download">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.19"/></svg>
     </button>`;
   }
   if (canCancel) {
-    html += `<button class="row-btn row-btn-cancel danger" data-act="cancel" data-id="${dl.id}" title="Cancel">
+    html += `<button class="row-btn row-btn-cancel danger" data-act="cancel" data-id="${escHtml(dl.id)}" title="Cancel">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>`;
   }
-  html += `<button class="row-btn row-btn-delete danger" data-act="delete" data-id="${dl.id}" title="Delete">
+  html += `<button class="row-btn row-btn-delete danger" data-act="delete" data-id="${escHtml(dl.id)}" title="Delete">
     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
   </button>`;
   return html;
@@ -207,11 +207,11 @@ export function buildRow(dl: any, index = 0): HTMLTableRowElement {
 
   tr.innerHTML = `
     <td class="col-check">
-      <input type="checkbox" class="row-check" data-id="${dl.id}" ${state.selected.has(dl.id) ? 'checked' : ''} />
+      <input type="checkbox" class="row-check" data-id="${escHtml(dl.id)}" ${state.selected.has(dl.id) ? 'checked' : ''} />
     </td>
     <td class="col-file">
       <div class="file-cell">
-        <div class="file-ext-badge">${badgeMarkup}</div>
+        <div class="file-ext-badge">${ext ? escHtml(ext.slice(0, 4).toUpperCase()) : badgeMarkup}</div>
         <div class="file-meta-wrap">
           <div class="file-name-row">
             <span class="file-name" title="${escHtml(dl.filename)}">${escHtml(truncateName(dl.filename, 36))}</span>
@@ -225,18 +225,18 @@ export function buildRow(dl: any, index = 0): HTMLTableRowElement {
 
               if (isDuplicate) {
                 return `
-                  <button type="button" class="smart-folder-link smart-file-link" data-id="${dl.id}" title="Click to open file: ${escHtml(dl.filename || folder || label)}">
+                  <button type="button" class="smart-folder-link smart-file-link" data-id="${escHtml(dl.id)}" title="Click to open file: ${escHtml(dl.filename || folder || label)}">
                     <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                     <span>${escHtml(folder || label)}</span>
                   </button>
                 `;
               }
               return `
-                <button type="button" class="smart-badge-pill smart-file-link" data-id="${dl.id}" title="Classified: ${escHtml(label)} — Click to open file">
-                  <span class="smart-icon">${icon}</span>
+                <button type="button" class="smart-badge-pill smart-file-link" data-id="${escHtml(dl.id)}" title="Classified: ${escHtml(label)} — Click to open file">
+                  <span class="smart-icon">${escHtml(icon)}</span>
                   <span class="smart-label">${escHtml(label)}</span>
                 </button>
-                <button type="button" class="smart-folder-link smart-file-link" data-id="${dl.id}" title="Click to open file: ${escHtml(dl.filename || folder)}">
+                <button type="button" class="smart-folder-link smart-file-link" data-id="${escHtml(dl.id)}" title="Click to open file: ${escHtml(dl.filename || folder)}">
                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                   <span>${escHtml(folder)}</span>
                 </button>
@@ -283,7 +283,7 @@ export function buildRow(dl: any, index = 0): HTMLTableRowElement {
 
 export function updateTableRowState(id: string): void {
   const tbody = document.getElementById('dl-tbody');
-  const tr = tbody?.querySelector(`tr[data-id="${id}"]`);
+  const tr = tbody?.querySelector(`tr[data-id="${safeCssEscape(id)}"]`);
   const dl = state.downloads[id];
   if (!dl) return;
 
@@ -356,7 +356,7 @@ export function renderDynamicDashboardShelves(): void {
 
   for (const [key, data] of shelfCounts.entries()) {
     const isActive = state.activeSmartShelf === key ? 'active' : '';
-    html += `<button type="button" class="smart-shelf-chip ${isActive}" data-shelf="${key}">${data.icon} ${data.label} (${data.count})</button>`;
+    html += `<button type="button" class="smart-shelf-chip ${isActive}" data-shelf="${escHtml(key)}">${escHtml(data.icon)} ${escHtml(data.label)} (${data.count})</button>`;
   }
 
   container.innerHTML = html;
@@ -439,10 +439,10 @@ export function toggleChunkDrawer(id: string, tr?: HTMLTableRowElement): void {
   const tbody = document.getElementById('dl-tbody');
   if (!tbody) return;
 
-  const targetTr = tr || (tbody.querySelector(`tr[data-id="${id}"]`) as HTMLTableRowElement | null);
+  const targetTr = tr || (tbody.querySelector(`tr[data-id="${safeCssEscape(id)}"]`) as HTMLTableRowElement | null);
   if (!targetTr) return;
 
-  const existingDrawer = tbody.querySelector(`tr.chunk-drawer-tr[data-for-id="${id}"]`);
+  const existingDrawer = tbody.querySelector(`tr.chunk-drawer-tr[data-for-id="${safeCssEscape(id)}"]`);
 
   if (existingDrawer) {
     existingDrawer.remove();
@@ -528,7 +528,10 @@ export async function openDownloadedFile(id: string): Promise<void> {
 
   const tryOpenChromeId = (chromeId: number): boolean => {
     try {
-      chrome.downloads.open(chromeId);
+      const p: any = chrome.downloads.open(chromeId);
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => chrome.downloads.show?.(chromeId));
+      }
       if (chrome.runtime.lastError) {
         return false;
       }
@@ -554,25 +557,20 @@ export async function openDownloadedFile(id: string): Promise<void> {
       chrome.downloads.search(
         { limit: 30, orderBy: ['-startTime'] },
         (results) => {
-          if (!results || results.length === 0) {
+          if (chrome.runtime?.lastError || !results || results.length === 0) {
             act(MSG.SHOW_IN_FOLDER, id);
             return;
           }
 
           const match = results.find(r =>
             (dl.chromeDownloadId && r.id === dl.chromeDownloadId) ||
-            (r.filename && r.filename.endsWith(safeBase)) ||
+            (safeBase && r.filename && (r.filename.endsWith('/' + safeBase) || r.filename.endsWith('\\' + safeBase) || r.filename === safeBase)) ||
             (r.url && (r.url === dl.url || r.finalUrl === dl.url))
-          ) || results[0];
+          );
 
           if (match) {
             dl.chromeDownloadId = match.id;
-            try {
-              chrome.downloads.open(match.id);
-              if (chrome.runtime.lastError) {
-                chrome.downloads.show(match.id);
-              }
-            } catch {
+            if (!tryOpenChromeId(match.id)) {
               chrome.downloads.show(match.id);
             }
           } else {

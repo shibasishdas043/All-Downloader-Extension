@@ -177,16 +177,21 @@ export async function computeBlobSha256(
     return hasher.digest();
   }
 
-  for (let offset = 0; offset < total; offset += sliceSize) {
-    const end = Math.min(offset + sliceSize, total);
+  const safeSliceSize = Number.isFinite(sliceSize) && sliceSize > 0 ? sliceSize : 4 * 1024 * 1024;
+  let bytesSinceYield = 0;
+
+  for (let offset = 0; offset < total; offset += safeSliceSize) {
+    const end = Math.min(offset + safeSliceSize, total);
     const slice = blob.slice(offset, end);
     const buffer = await slice.arrayBuffer();
     hasher.update(new Uint8Array(buffer));
     if (onProgress) {
       onProgress(end, total);
     }
-    // Yield every 16MB to allow garbage collection and IPC responsiveness
-    if (offset > 0 && offset % (16 * 1024 * 1024) === 0) {
+    bytesSinceYield += (end - offset);
+    // Yield every ~16MB to allow garbage collection and IPC responsiveness
+    if (bytesSinceYield >= 16 * 1024 * 1024) {
+      bytesSinceYield = 0;
       await new Promise((r) => setTimeout(r, 0));
     }
   }

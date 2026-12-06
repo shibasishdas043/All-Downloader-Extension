@@ -49,22 +49,30 @@ export function stripQuery(raw: string): string {
   }
 }
 
+function safeDecodeURIComponent(str: string): string {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
 export function getFilename(raw: string): string {
   if (!raw) return '';
   if (raw.includes('\\') || /^[a-zA-Z]:/.test(raw)) {
     const parts = raw.split(/[/\\]/).filter(Boolean);
     const last = parts[parts.length - 1] || '';
-    return decodeURIComponent(last.split('?')[0].split('#')[0]);
+    return safeDecodeURIComponent(last.split('?')[0].split('#')[0]);
   }
   try {
     const u = new URL(raw);
     const parts = u.pathname.split('/').filter(Boolean);
     const last = parts[parts.length - 1] || '';
-    return decodeURIComponent(last.split('?')[0].split('#')[0]);
+    return safeDecodeURIComponent(last.split('?')[0].split('#')[0]);
   } catch {
     const parts = raw.split(/[/\\]/).filter(Boolean);
     const last = parts[parts.length - 1] || '';
-    return decodeURIComponent(last.split('?')[0].split('#')[0]);
+    return safeDecodeURIComponent(last.split('?')[0].split('#')[0]);
   }
 }
 

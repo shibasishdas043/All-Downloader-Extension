@@ -93,7 +93,6 @@ export class HostConnectionGovernor {
           set.delete(downloadId);
           affectedOrigin = origin;
           if (set.size === 0) this.downloadsByHost.delete(origin);
-          break;
         }
       }
     }

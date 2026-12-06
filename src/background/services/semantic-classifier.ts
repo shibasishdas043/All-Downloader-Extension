@@ -676,8 +676,14 @@ export function classifyDownloadDynamic(input: DynamicClassifierInput): DynamicS
     let score = 0;
 
     for (const kw of rule.keywords) {
-      const cleanKw = kw.replace(/[-_./]/g, ' ');
-      if (unifiedContext.includes(kw) || normalizedContext.includes(cleanKw)) {
+      const cleanKw = kw.replace(/[-_./]/g, ' ').trim();
+      const isShortToken = cleanKw.length <= 4 && !cleanKw.includes(' ');
+      if (isShortToken) {
+        const escaped = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`\\b${escaped}\\b`, 'i').test(normalizedContext)) {
+          score += rule.weight;
+        }
+      } else if (unifiedContext.includes(kw) || normalizedContext.includes(cleanKw)) {
         score += rule.weight;
       }
     }

@@ -61,9 +61,9 @@ export class SpeedTracker {
 
     this.samples.push({ time: now, bytes: totalReceived });
 
-    // Prune samples outside the window
+    // Prune samples outside the window, keeping at least the immediate prior sample when >1 exists
     const cutoff = now - this.windowMs;
-    while (this.samples.length > 1 && (this.samples[0]?.time ?? 0) < cutoff) {
+    while (this.samples.length > 2 && (this.samples[0]?.time ?? 0) < cutoff) {
       this.samples.shift();
     }
 

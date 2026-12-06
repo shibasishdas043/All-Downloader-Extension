@@ -34,7 +34,8 @@ export class QueueManager {
   // ── Configuration ─────────────────────────────────────────
 
   setMaxConcurrent(n: number): void {
-    this.maxConcurrent = Math.max(1, n);
+    const parsed = Number(n);
+    this.maxConcurrent = Number.isFinite(parsed) ? Math.max(1, Math.floor(parsed)) : 3;
     this._flush();
   }
 
@@ -44,11 +45,17 @@ export class QueueManager {
    * Enqueue a download. If slots are free, starts immediately.
    */
   enqueue(downloadId: string, scheduledAt: number | null = null): void {
+    if (this.running.has(downloadId)) {
+      return;
+    }
     if (scheduledAt && scheduledAt > Date.now()) {
+      const idx = this.queue.indexOf(downloadId);
+      if (idx !== -1) this.queue.splice(idx, 1);
       // Deferred — register a chrome.alarms entry
       this._scheduleAlarm(downloadId, scheduledAt);
       return;
     }
+    this._cancelAlarm(downloadId);
     if (!this.queue.includes(downloadId)) {
       this.queue.push(downloadId);
     }
@@ -126,6 +133,9 @@ export class QueueManager {
   clear(): string[] {
     const cleared = [...this.queue];
     this.queue = [];
+    for (const scheduledId of Array.from(this.scheduled.keys())) {
+      this._cancelAlarm(scheduledId);
+    }
     return cleared;
   }
 

@@ -75,6 +75,8 @@ export async function probeUrl(
         if (getRes.ok || getRes.status === 206) {
           res = getRes;
           isRangeProbe = true;
+        } else if (getRes.body) {
+          try { await getRes.body.cancel(); } catch {}
         }
       } catch {
         // Both HEAD with length and GET probe failed
@@ -125,7 +127,7 @@ export async function probeUrl(
     acceptsRanges = true;
   }
 
-  if (!contentLength) {
+  if (!contentLength && res.status !== 206) {
     contentLength = parseContentLength(res);
   }
 
@@ -146,12 +148,29 @@ export async function probeUrl(
   const etag = res.headers.get('ETag')?.trim() || null;
   const lastModified = res.headers.get('Last-Modified')?.trim() || null;
 
-  // Check RFC 3230 / RFC 5843 / RFC 8941 Digest headers
-  const digest = res.headers.get('Digest') || res.headers.get('Repr-Digest') || '';
+  // Check RFC 3230 / RFC 5843 / RFC 9530 Digest headers (normalize Base64 -> lowercase hex)
+  const digest = res.headers.get('Repr-Digest') || res.headers.get('Digest') || '';
   let hashExpected: string | null = null;
-  const shaMatch = digest.match(/sha-?256=([A-Za-z0-9+/=]+)/i);
+  const shaMatch = digest.match(/sha-?256\s*=\s*:?([A-Za-z0-9+/=_-]+):?/i);
   if (shaMatch && shaMatch[1]) {
-    hashExpected = shaMatch[1].trim();
+    const rawDigest = shaMatch[1].trim();
+    if (/^[a-f0-9]{64}$/i.test(rawDigest)) {
+      hashExpected = rawDigest.toLowerCase();
+    } else {
+      try {
+        const b64 = rawDigest.replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(b64);
+        if (bin.length === 32) {
+          let hex = '';
+          for (let i = 0; i < bin.length; i++) {
+            hex += bin.charCodeAt(i).toString(16).padStart(2, '0');
+          }
+          hashExpected = hex;
+        }
+      } catch {
+        // Ignore malformed digest header
+      }
+    }
   }
 
     return {
@@ -177,11 +196,11 @@ export function parseContentLength(res: Response): number {
   return isFinite(n) && n > 0 ? n : 0;
 }
 
-export function parseFilename(res: Response, url: string): string {
+export function parseFilename(res: Response, url: string): string | null {
   const cd = res.headers.get('Content-Disposition') || '';
 
-  // RFC 5987 / RFC 6266 filename*=UTF-8''filename.ext
-  let m = cd.match(/filename\*\s*=\s*UTF-8''([^;\s]+)/i);
+  // RFC 5987 / RFC 6266 filename*=UTF-8'<lang>'filename.ext
+  let m = cd.match(/filename\*\s*=\s*UTF-8'[^']*'([^;\s]+)/i);
   if (m && m[1]) {
     try {
       return decodeURIComponent(m[1]).replace(/[/\\?%*:|"<>]/g, '_');
@@ -208,7 +227,7 @@ export function parseFilename(res: Response, url: string): string {
     /* ignore URL parse error */
   }
 
-  return 'download';
+  return null;
 }
 
 export function combineSignals(s1: AbortSignal, s2: AbortSignal): AbortSignal {

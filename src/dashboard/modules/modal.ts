@@ -9,11 +9,26 @@ export function bindModal(): void {
   const $modal = document.getElementById('modal-add');
   if (!$modal) return;
 
-  document.getElementById('modal-close')?.addEventListener('click', () => { $modal.hidden = true; });
-  document.getElementById('dash-modal-cancel')?.addEventListener('click', () => { $modal.hidden = true; });
-  $modal.addEventListener('click', (e) => { if (e.target === $modal) $modal.hidden = true; });
+  const closeAndReset = () => {
+    $modal.hidden = true;
+    const urlInput = document.getElementById('dash-url-input') as HTMLInputElement | null;
+    const fnInput = document.getElementById('dash-filename-input') as HTMLInputElement | null;
+    const scInput = document.getElementById('dash-schedule-input') as HTMLInputElement | null;
+    if (urlInput) urlInput.value = '';
+    if (fnInput) fnInput.value = '';
+    if (scInput) scInput.value = '';
+  };
 
-  document.getElementById('dash-btn-start')?.addEventListener('click', async () => {
+  document.getElementById('modal-close')?.addEventListener('click', closeAndReset);
+  document.getElementById('dash-modal-cancel')?.addEventListener('click', closeAndReset);
+  $modal.addEventListener('click', (e) => { if (e.target === $modal) closeAndReset(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$modal.hidden) closeAndReset();
+  });
+
+  const btnStart = document.getElementById('dash-btn-start') as HTMLButtonElement | null;
+  btnStart?.addEventListener('click', async () => {
+    if (btnStart.disabled) return;
     const urlInput = document.getElementById('dash-url-input') as HTMLInputElement | null;
     const url = urlInput?.value.trim() || '';
     const fnInput = document.getElementById('dash-filename-input') as HTMLInputElement | null;
@@ -30,12 +45,15 @@ export function bindModal(): void {
       return;
     }
 
-    const scheduledAt = sched ? new Date(sched).getTime() : null;
-    await sendMsg({ type: MSG.START_DOWNLOAD, payload: { url, filename, scheduledAt } });
+    const parsedSched = sched ? new Date(sched).getTime() : null;
+    const scheduledAt = parsedSched && Number.isFinite(parsedSched) && parsedSched > Date.now() ? parsedSched : null;
 
-    $modal.hidden = true;
-    if (urlInput) urlInput.value = '';
-    if (fnInput) fnInput.value = '';
-    if (scInput) scInput.value = '';
+    btnStart.disabled = true;
+    try {
+      await sendMsg({ type: MSG.START_DOWNLOAD, payload: { url, filename, scheduledAt } });
+      closeAndReset();
+    } finally {
+      btnStart.disabled = false;
+    }
   });
 }

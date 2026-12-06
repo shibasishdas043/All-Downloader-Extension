@@ -131,7 +131,8 @@ export async function startDownload(
           console.warn('[ADL] Server rejected byte range requests mid-stream. Falling back to single-stream download.');
           await clearChunks(download.id);
           progress.received = 0;
-          emit();
+          progress.lastBroadcast = 0;
+          emit([]);
           result = await executeSingleDownload({
             download,
             fallbackMime: mimeType || 'application/octet-stream',
@@ -151,16 +152,41 @@ export async function startDownload(
           if (freshMeta.resolvedUrl) {
             download.resolvedUrl = freshMeta.resolvedUrl;
           }
-          result = await executeChunkedDownload({
-            download,
-            totalSize: freshMeta.contentLength || totalSize,
-            mimeType: freshMeta.mimeType || mimeType || 'application/octet-stream',
-            settings,
-            controller,
-            throttle,
-            progress,
-            emit,
-          });
+          try {
+            result = await executeChunkedDownload({
+              download,
+              totalSize: freshMeta.contentLength || totalSize,
+              mimeType: freshMeta.mimeType || mimeType || 'application/octet-stream',
+              settings,
+              controller,
+              throttle,
+              progress,
+              emit,
+            });
+          } catch (retryErr: any) {
+            if (
+              retryErr?.name === 'RangeNotSupportedError' ||
+              retryErr?.message?.includes('RangeNotSupported') ||
+              retryErr?.name === 'ResourceModifiedError' ||
+              retryErr?.message?.includes('ResourceModified')
+            ) {
+              console.warn('[ADL] Chunked retry failed coherence/range check. Falling back to single-stream download.');
+              await clearChunks(download.id);
+              progress.received = 0;
+              progress.lastBroadcast = 0;
+              emit([]);
+              result = await executeSingleDownload({
+                download,
+                fallbackMime: freshMeta.mimeType || mimeType || 'application/octet-stream',
+                controller,
+                throttle,
+                progress,
+                emit,
+              });
+            } else {
+              throw retryErr;
+            }
+          }
         } else {
           throw err;
         }
@@ -176,10 +202,12 @@ export async function startDownload(
       });
     }
 
-    deleteRegistryEntry(download.id);
-    hostGovernor.unregisterDownload(download.id, download.url);
+    if (getRegistryEntry(download.id)?.controller === controller) {
+      deleteRegistryEntry(download.id);
+    }
+    hostGovernor.unregisterDownload(download.id);
 
-    const finalSize = progress.total || result.totalSize;
+    const finalSize = result.totalSize || progress.total;
     tracker.record(finalSize, finalSize);
     onProgress(
       download.id,
@@ -191,8 +219,10 @@ export async function startDownload(
     await onComplete(download.id, result, filename);
 
   } catch (err: any) {
-    deleteRegistryEntry(download.id);
-    hostGovernor.unregisterDownload(download.id, download.url);
+    if (getRegistryEntry(download.id)?.controller === controller) {
+      deleteRegistryEntry(download.id);
+    }
+    hostGovernor.unregisterDownload(download.id);
     if (err?.name === 'AbortError') return;
     onError(download.id, err?.message || 'Unknown download error');
   }

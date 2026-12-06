@@ -73,8 +73,9 @@ export function resolveDownloadRoute(options: ResolveOptions): SmartRoutingResol
     const ruleResult = routingEngine.resolve(ctx);
 
     if (ruleResult.matchedRule) {
-      const resolvedFilename = ruleResult.filename || filename;
-      const targetRuleFolder = ruleResult.savePath !== undefined
+      const resolvedFilename = sanitizeFilename(ruleResult.filename || filename);
+      const hasRuleFolder = ruleResult.matchedRule.action !== 'rename' && Boolean(ruleResult.savePath);
+      const targetRuleFolder = hasRuleFolder
         ? ruleResult.savePath
         : (settings.organizeByCategoryFolders ? categoryFolder : undefined);
 
@@ -157,7 +158,7 @@ export function resolveDownloadRoute(options: ResolveOptions): SmartRoutingResol
   }
 
   // ── Step 3: Global Fallback (Smart Routing Disabled or Flat) ──
-  const fallbackFolder = (isSmartRoutingEnabled && structure === 'category') ? categoryFolder : undefined;
+  const fallbackFolder = (settings.organizeByCategoryFolders && structure !== 'flat') ? categoryFolder : undefined;
   const defaultPath = buildSavePath(settings.defaultSavePath, filename, fallbackFolder);
   return {
     savePath: defaultPath,

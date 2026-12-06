@@ -1243,31 +1243,31 @@ export function updateSimulatorPreview(): void {
     <div class="sim-result-header">
       <div class="sim-result-badges">
         ${matchSource}
-        ${res.smartBadge ? `<span class="sim-shelf-badge">${res.smartBadge.icon} ${res.smartBadge.label}</span>` : ''}
+        ${res.smartBadge ? `<span class="sim-shelf-badge">${escapeHtml(res.smartBadge.icon)} ${escapeHtml(res.smartBadge.label)}</span>` : ''}
       </div>
     </div>
     <div class="sim-path-display">
       <span class="sim-path-label">Destination Folder:</span>
       <div class="sim-path-val">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        <span>${fullFolderText}</span>
+        <span>${escapeHtml(fullFolderText)}</span>
       </div>
     </div>
     <div class="sim-filename-display">
       <span class="sim-path-label">Smart Filename:</span>
       <div class="sim-filename-val">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span>${res.filename}</span>
+        <span>${escapeHtml(res.filename)}</span>
       </div>
     </div>
     ${res.semantic?.entities ? `
       <div class="sim-entities-row">
         <span class="sim-entities-label">Extracted Context:</span>
-        ${res.semantic.entities.organization ? `<span class="sim-entity-tag">🏛️ ${res.semantic.entities.organization}</span>` : ''}
-        ${res.semantic.entities.identifier ? `<span class="sim-entity-tag">🏷️ ID: ${res.semantic.entities.identifier}</span>` : ''}
-        ${res.semantic.entities.year ? `<span class="sim-entity-tag">📅 Year: ${res.semantic.entities.year}</span>` : ''}
-        ${res.semantic.entities.month ? `<span class="sim-entity-tag">🗓️ Month: ${res.semantic.entities.month}</span>` : ''}
-        ${res.semantic.entities.pathBreadcrumbs && res.semantic.entities.pathBreadcrumbs.length > 0 ? `<span class="sim-entity-tag">📂 Breadcrumb: ${res.semantic.entities.pathBreadcrumbs.join(' / ')}</span>` : ''}
+        ${res.semantic.entities.organization ? `<span class="sim-entity-tag">🏛️ ${escapeHtml(res.semantic.entities.organization)}</span>` : ''}
+        ${res.semantic.entities.identifier ? `<span class="sim-entity-tag">🏷️ ID: ${escapeHtml(res.semantic.entities.identifier)}</span>` : ''}
+        ${res.semantic.entities.year ? `<span class="sim-entity-tag">📅 Year: ${escapeHtml(res.semantic.entities.year)}</span>` : ''}
+        ${res.semantic.entities.month ? `<span class="sim-entity-tag">🗓️ Month: ${escapeHtml(res.semantic.entities.month)}</span>` : ''}
+        ${res.semantic.entities.pathBreadcrumbs && res.semantic.entities.pathBreadcrumbs.length > 0 ? `<span class="sim-entity-tag">📂 Breadcrumb: ${escapeHtml(res.semantic.entities.pathBreadcrumbs.join(' / '))}</span>` : ''}
       </div>
     ` : ''}
   `;

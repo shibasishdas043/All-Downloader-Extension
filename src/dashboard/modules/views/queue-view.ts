@@ -9,7 +9,7 @@ import {
 import { state } from '../state.js';
 import { sendMsg } from '../api.js';
 import { escHtml, updateSliderFill } from '../dom-helpers.js';
-import { updateBadges } from '../sidebar.js';
+import { updateBadges, updateSidebarStats } from '../sidebar.js';
 
 export function renderQueue(): void {
   const list = document.getElementById('queue-list');
@@ -89,22 +89,22 @@ export function renderQueue(): void {
       </div>
       <div class="q-actions">
         ${idx > 0 ? `
-          <button class="q-action-btn q-btn-boost" data-q-action="boost" data-id="${dl.id}" title="Boost to front of queue">
+          <button class="q-action-btn q-btn-boost" data-q-action="boost" data-id="${escHtml(dl.id)}" title="Boost to front of queue">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
           </button>
-          <button class="q-action-btn" data-q-action="move-up" data-id="${dl.id}" title="Move up">
+          <button class="q-action-btn" data-q-action="move-up" data-id="${escHtml(dl.id)}" title="Move up">
             <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="12,5 4,19 20,19"/></svg>
           </button>
         ` : ''}
         ${idx < queued.length - 1 ? `
-          <button class="q-action-btn" data-q-action="move-down" data-id="${dl.id}" title="Move down">
+          <button class="q-action-btn" data-q-action="move-down" data-id="${escHtml(dl.id)}" title="Move down">
             <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="12,19 4,5 20,5"/></svg>
           </button>
         ` : ''}
-        <button class="q-action-btn" data-q-action="start" data-id="${dl.id}" title="Start immediately">
+        <button class="q-action-btn" data-q-action="start" data-id="${escHtml(dl.id)}" title="Start immediately">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5,3 19,12 5,21"/></svg>
         </button>
-        <button class="q-action-btn q-btn-cancel" data-q-action="cancel" data-id="${dl.id}" title="Cancel & remove">
+        <button class="q-action-btn q-btn-cancel" data-q-action="cancel" data-id="${escHtml(dl.id)}" title="Cancel & remove">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -167,20 +167,26 @@ export function bindQueue(): void {
         if (res?.queueOrder) state.latestQueueOrder = res.queueOrder;
         renderQueue();
       } else if (action === 'start') {
-        await sendMsg({ type: MSG.START_QUEUED_NOW, id });
-        if (state.downloads[id]) {
-          state.downloads[id].state = DOWNLOAD_STATE.DOWNLOADING;
-          state.downloads[id].status = DOWNLOAD_STATE.DOWNLOADING;
+        const res = await sendMsg({ type: MSG.START_QUEUED_NOW, id });
+        if (res?.ok && state.downloads[id]) {
+          if (res.queueOrder) state.latestQueueOrder = res.queueOrder;
+          const st = state.downloads[id].state || state.downloads[id].status;
+          if (st === DOWNLOAD_STATE.QUEUED || st === DOWNLOAD_STATE.PAUSED) {
+            state.downloads[id].state = DOWNLOAD_STATE.CONNECTING;
+            state.downloads[id].status = DOWNLOAD_STATE.CONNECTING;
+          }
         }
         renderQueue();
+        updateSidebarStats();
         updateBadges();
       } else if (action === 'cancel') {
-        await sendMsg({ type: MSG.CANCEL_DOWNLOAD, id });
-        if (state.downloads[id]) {
+        const res = await sendMsg({ type: MSG.CANCEL_DOWNLOAD, id });
+        if (res?.ok && state.downloads[id]) {
           state.downloads[id].state = DOWNLOAD_STATE.CANCELLED;
           state.downloads[id].status = DOWNLOAD_STATE.CANCELLED;
         }
         renderQueue();
+        updateSidebarStats();
         updateBadges();
       }
     });

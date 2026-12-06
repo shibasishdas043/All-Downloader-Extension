@@ -92,6 +92,7 @@ export async function streamChunksToDisk(
 
   let bytesWritten = 0;
   const SLICE_SIZE = 32 * 1024 * 1024; // 32 MB bounded slices for constant memory footprint
+  let streamClosed = false;
 
   let finalFilename = fileHandle?.name || filename;
   try {
@@ -144,23 +145,39 @@ export async function streamChunksToDisk(
             onProgress(bytesWritten, totalBytes, pct);
           }
         }
+      } else if (ArrayBuffer.isView(chunk as unknown)) {
+        const viewObj = chunk as unknown as ArrayBufferView;
+        for (let offset = 0; offset < viewObj.byteLength; offset += SLICE_SIZE) {
+          const len = Math.min(SLICE_SIZE, viewObj.byteLength - offset);
+          const u8 = new Uint8Array(viewObj.buffer, viewObj.byteOffset + offset, len);
+          await writable.write(u8);
+          bytesWritten += u8.byteLength;
+
+          if (onProgress) {
+            const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 0;
+            onProgress(bytesWritten, totalBytes, pct);
+          }
+        }
       } else {
         const buf = (chunk as any).buffer || chunk;
-        const u8 = new Uint8Array(buf);
-        await writable.write(u8);
-        bytesWritten += u8.byteLength;
+        const view = new Uint8Array(buf);
+        for (let offset = 0; offset < view.byteLength; offset += SLICE_SIZE) {
+          const u8 = view.subarray(offset, Math.min(offset + SLICE_SIZE, view.byteLength));
+          await writable.write(u8);
+          bytesWritten += u8.byteLength;
 
-        if (onProgress) {
-          const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 100;
-          onProgress(bytesWritten, totalBytes, pct);
+          if (onProgress) {
+            const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 0;
+            onProgress(bytesWritten, totalBytes, pct);
+          }
         }
       }
     }
 
     // Verify all expected bytes were written to the stream
-    if (totalBytes > 0 && bytesWritten < totalBytes) {
+    if (totalBytes > 0 && bytesWritten !== totalBytes) {
       throw new Error(
-        `Integrity check failed: Expected ${totalBytes} bytes but only wrote ${bytesWritten} bytes to disk.`
+        `Integrity check failed: Expected ${totalBytes} bytes but wrote ${bytesWritten} bytes to disk.`
       );
     }
 
@@ -171,6 +188,7 @@ export async function streamChunksToDisk(
 
     try {
       await writable.close();
+      streamClosed = true;
     } catch (closeErr: any) {
       console.error('[ADL DirectSaver] writable.close() failed:', closeErr);
       throw closeErr;
@@ -181,12 +199,18 @@ export async function streamChunksToDisk(
       try {
         const diskFile = await fileHandle.getFile();
         if (diskFile) {
-          if (diskFile.size > 0) {
-            verifiedSize = diskFile.size;
-          } else if (diskFile.size === 0 && bytesWritten > 0) {
+          if (diskFile.size === 0 && bytesWritten > 0) {
             throw new Error(
               `File verification failed: Target file "${finalFilename}" is 0 bytes on disk (expected ${bytesWritten} bytes). The destination file may be locked by Windows Explorer or antivirus.`
             );
+          }
+          if (bytesWritten > 0 && diskFile.size !== bytesWritten) {
+            throw new Error(
+              `File verification failed: Target file "${finalFilename}" is ${diskFile.size} bytes on disk (expected ${bytesWritten} bytes).`
+            );
+          }
+          if (diskFile.size > 0) {
+            verifiedSize = diskFile.size;
           }
         }
       } catch (verifyErr) {
@@ -198,9 +222,10 @@ export async function streamChunksToDisk(
     }
 
     // Notify background coordinator that direct save completed with verified size
+    let swAck: any = null;
     try {
       if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        await chrome.runtime.sendMessage({
+        swAck = await chrome.runtime.sendMessage({
           type: MSG.DIRECT_SAVE_COMPLETED,
           id: downloadId,
           size: verifiedSize,
@@ -210,7 +235,7 @@ export async function streamChunksToDisk(
     } catch {
       try {
         await new Promise((r) => setTimeout(r, 250));
-        await chrome.runtime?.sendMessage({
+        swAck = await chrome.runtime?.sendMessage({
           type: MSG.DIRECT_SAVE_COMPLETED,
           id: downloadId,
           size: verifiedSize,
@@ -221,12 +246,18 @@ export async function streamChunksToDisk(
       }
     }
 
+    if (swAck && swAck.ok === false) {
+      return { success: false, error: 'Background service worker rejected save completion.' };
+    }
+
     return { success: true, bytesWritten: verifiedSize, finalFilename };
   } catch (err: any) {
-    try {
-      await writable.abort();
-    } catch {
-      // ignore abort error
+    if (!streamClosed) {
+      try {
+        await writable.abort();
+      } catch {
+        // ignore abort error
+      }
     }
     const rawMsg = err?.message || 'Error streaming data to disk';
     console.error('[ADL DirectSaver] Direct save failed:', err);

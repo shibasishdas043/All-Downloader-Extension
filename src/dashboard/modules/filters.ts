@@ -60,8 +60,10 @@ export function getFilteredDownloads(): any[] {
     if (state.sortCol === 'filename') {
       result = (a.filename || '').localeCompare(b.filename || '', undefined, { numeric: true, sensitivity: 'base' });
     } else if (state.sortCol === 'total') {
-      const szA = a.total > 0 ? a.total : (a.received || 0);
-      const szB = b.total > 0 ? b.total : (b.received || 0);
+      const totA = a.total || a.filesize || a.fileSize || 0;
+      const totB = b.total || b.filesize || b.fileSize || 0;
+      const szA = totA > 0 ? totA : (a.received || a.receivedBytes || 0);
+      const szB = totB > 0 ? totB : (b.received || b.receivedBytes || 0);
       result = szA - szB;
     } else if (state.sortCol === 'speed') {
       const spA = a.state === DOWNLOAD_STATE.DOWNLOADING ? (a.speed || 0) : -1;
@@ -91,6 +93,7 @@ export function bindFilters(onFilterChange: () => void): void {
       document.querySelectorAll('.filter-tab').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       state.activeFilter = (btn as HTMLElement).dataset.filter || 'all';
+      state.currentPage = 1;
       onFilterChange();
     });
   });
@@ -100,6 +103,7 @@ export function bindFilters(onFilterChange: () => void): void {
       document.querySelectorAll('.chip').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       state.activeCat = (btn as HTMLElement).dataset.cat || 'all';
+      state.currentPage = 1;
       onFilterChange();
     });
   });
@@ -112,6 +116,7 @@ export function bindFilters(onFilterChange: () => void): void {
     document.querySelectorAll('#dashboard-smart-shelves .smart-shelf-chip').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     state.activeSmartShelf = shelf;
+    state.currentPage = 1;
     onFilterChange();
   });
 
@@ -134,6 +139,7 @@ export function bindFilters(onFilterChange: () => void): void {
       th.classList.add('active-sort');
       const curArrow = th.querySelector('.sort-arrow');
       if (curArrow) curArrow.textContent = state.sortDir === 'asc' ? '↑' : '↓';
+      state.currentPage = 1;
       onFilterChange();
     });
   });

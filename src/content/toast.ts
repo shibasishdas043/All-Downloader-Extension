@@ -136,22 +136,30 @@ export function displayInPageToast(filename: string): void {
     }
   `;
 
-  const safeName = filename || 'download';
-  const parts = safeName.split('.');
-  const ext = parts.length > 1 ? (parts.pop() || '').toUpperCase().slice(0, 4) : 'FILE';
+  const root = document.documentElement || document.body;
+  if (!root) return;
 
-  const escapedName = safeName
+  const escapeStr = (s: string) => s
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
 
+  const safeName = filename || 'download';
+  const baseName = safeName.split(/[/\\]/).pop() || safeName;
+  const dotIdx = baseName.lastIndexOf('.');
+  const rawExt = dotIdx > 0 && dotIdx < baseName.length - 1
+    ? baseName.slice(dotIdx + 1).toUpperCase().slice(0, 4)
+    : 'FILE';
+  const escapedExt = escapeStr(rawExt);
+  const escapedName = escapeStr(safeName);
+
   const toast = document.createElement('div');
   toast.className = 'adl-toast';
   toast.innerHTML = `
     <div class="badge-box">
-      <span class="badge-text">${ext}</span>
+      <span class="badge-text">${escapedExt}</span>
     </div>
     <div class="info-column">
       <span class="type-label">Download Started</span>
@@ -161,11 +169,11 @@ export function displayInPageToast(filename: string): void {
 
   shadow.appendChild(style);
   shadow.appendChild(toast);
-  document.documentElement.appendChild(container);
+  root.appendChild(container);
 
   let isDismissed = false;
   const dismiss = () => {
-    if (isDismissed) return;
+    if (isDismissed || !container.isConnected) return;
     isDismissed = true;
     toast.classList.add('closing');
     setTimeout(() => {
@@ -173,6 +181,6 @@ export function displayInPageToast(filename: string): void {
     }, 180);
   };
 
-  // Auto-dismiss after exactly 5 seconds
-  setTimeout(dismiss, 5000);
+  const timerId = setTimeout(dismiss, 5000);
+  (container as any).__adlDismissTimer = timerId;
 }
