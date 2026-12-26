@@ -1,7 +1,7 @@
 // ============================================================
 //  All-Downloader — Downloads Table View & RAF Updates
 // ============================================================
-import { DOWNLOAD_STATE, MSG } from '../../../shared/constants.js';
+import { DOWNLOAD_STATE, MSG, MAX_CHUNKABLE_SIZE_BYTES } from '../../../shared/constants.js';
 import {
   formatBytes, formatSpeed, formatHumanETA,
   truncateName, getExtension, safeCssEscape
@@ -80,9 +80,16 @@ export function flushProgressUpdates(): void {
     if (refs.speed) refs.speed.textContent = dl.autoReconnecting ? 'Reconnecting…' : (dl.state === DOWNLOAD_STATE.DOWNLOADING ? formatSpeed(dl.speed) : '—');
     if (refs.eta) refs.eta.innerHTML = formatETADisplay(dl);
 
-    if (refs.statusCol && (refs.statusCol.dataset.state !== dl.state || (refs.statusCol.dataset as any).reconnecting !== String(Boolean(dl.autoReconnecting)))) {
+    const readyFlag = String(Boolean(dl.isReadyToSave));
+    if (
+      refs.statusCol &&
+      (refs.statusCol.dataset.state !== dl.state ||
+        (refs.statusCol.dataset as any).reconnecting !== String(Boolean(dl.autoReconnecting)) ||
+        (refs.statusCol.dataset as any).readySave !== readyFlag)
+    ) {
       refs.statusCol.dataset.state = dl.state;
       (refs.statusCol.dataset as any).reconnecting = String(Boolean(dl.autoReconnecting));
+      (refs.statusCol.dataset as any).readySave = readyFlag;
       refs.statusCol.innerHTML = buildStateBadge(dl.state, dl);
       refs.tr.dataset.state = dl.state;
       const actionsWrap = refs.actionsWrap || refs.tr.querySelector<HTMLElement>('.row-actions');
@@ -111,8 +118,9 @@ export function buildStateBadge(dlState: string, dl?: any): string {
     dl?.isReadyToSave ||
     (dlState === DOWNLOAD_STATE.PAUSED && ((dl?.percent && dl.percent >= 100) || (dl?.filesize > 0 && dl.received >= dl.filesize)))
   );
+  const statusTooltip = dl?.errorMessage ? ` title="${escHtml(dl.errorMessage)}"` : '';
   if (isReadyToSave) {
-    return `<span class="status-badge ready-save"><span class="status-dot"></span>Ready to Save</span>`;
+    return `<span class="status-badge ready-save"${statusTooltip}><span class="status-dot"></span>Ready to Save</span>`;
   }
   if (dl?.autoReconnecting) {
     return `<span class="status-badge reconnecting"><span class="status-dot"></span>Reconnecting…</span>`;
@@ -128,7 +136,7 @@ export function buildStateBadge(dlState: string, dl?: any): string {
     [DOWNLOAD_STATE.MERGING]:     'Saving',
     [DOWNLOAD_STATE.VERIFYING]:   'Verifying',
   };
-  return `<span class="status-badge ${escHtml(dlState)}"><span class="status-dot"></span>${escHtml(labels[dlState] || dlState)}</span>`;
+  return `<span class="status-badge ${escHtml(dlState)}"${statusTooltip}><span class="status-dot"></span>${escHtml(labels[dlState] || dlState)}</span>`;
 }
 
 export function buildRowActions(dl: any): string {
@@ -667,8 +675,13 @@ async function handleSaveDisk(id: string, btn: HTMLElement): Promise<void> {
   const dl = state.downloads[id];
   if (!dl) return;
 
+  const origSvgHtml = btn.querySelector('svg')?.outerHTML || '';
+  const spinnerSvg = `<svg class="save-spinner-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.28"/><path d="M12 3a9 9 0 0 1 9 9"/></svg>`;
+
   btn.classList.add('loading');
   (btn as HTMLButtonElement).disabled = true;
+  const oldSvg = btn.querySelector('svg');
+  if (oldSvg) oldSvg.outerHTML = spinnerSvg;
   const btnSpan = btn.querySelector('span');
   if (btnSpan) btnSpan.textContent = 'Saving…';
 
@@ -676,6 +689,10 @@ async function handleSaveDisk(id: string, btn: HTMLElement): Promise<void> {
   const speedCell = tr?.querySelector('.speed-cell');
   const fill = tr?.querySelector('.tbl-progress-fill') as HTMLElement | null;
   const label = tr?.querySelector('.tbl-progress-label');
+  const statusCol = tr?.querySelector('.col-status') as HTMLElement | null;
+  if (statusCol) {
+    statusCol.innerHTML = buildStateBadge(DOWNLOAD_STATE.MERGING, { ...dl, isReadyToSave: false });
+  }
 
   try {
     const chunkCount = dl.totalChunks || dl.chunkCount || (await getChunkCount(id)) || 1;
@@ -688,19 +705,44 @@ async function handleSaveDisk(id: string, btn: HTMLElement): Promise<void> {
       totalSize,
       dl.mimeType || undefined,
       (_written, _total, pct) => {
-        if (speedCell) speedCell.textContent = `Saving ${pct}%…`;
+        if (speedCell) speedCell.textContent = `Saving ${pct}%`;
         if (fill)  fill.style.width = `${pct}%`;
         if (label) label.textContent = `${pct}%`;
-        if (btnSpan) btnSpan.textContent = `Saving ${pct}%…`;
+        if (btnSpan) btnSpan.textContent = `Saving ${pct}%`;
       }
     );
 
     if (res.success) {
       dl.isReadyToSave = false;
       dl.state = DOWNLOAD_STATE.COMPLETED;
+      dl.status = DOWNLOAD_STATE.COMPLETED;
       renderDownloadsTable();
     } else if (res.cancelled) {
       if (speedCell) speedCell.textContent = '—';
+      if (statusCol) statusCol.innerHTML = buildStateBadge(dl.state, dl);
+    } else if (res.isCorrupted) {
+      console.error('[ADL Dashboard Archive Integrity Error]:', res.error);
+      dl.errorMessage = res.error;
+      alert(`Corrupted Download: ${res.error}`);
+      dl.isReadyToSave = true;
+      if (speedCell) speedCell.textContent = '—';
+      renderDownloadsTable();
+    } else if (res.isFileLockError && totalSize > 0 && totalSize < MAX_CHUNKABLE_SIZE_BYTES) {
+      if (speedCell) speedCell.textContent = 'Saving…';
+      if (btnSpan) btnSpan.textContent = 'Saving…';
+      const fallbackRes = await sendMsg({ type: MSG.SAVE_VIA_BROWSER, id });
+      if (fallbackRes?.ok) {
+        dl.isReadyToSave = false;
+        dl.state = DOWNLOAD_STATE.MERGING;
+        dl.status = DOWNLOAD_STATE.MERGING;
+        updateTableRowState(id);
+        return;
+      }
+      console.error('[ADL Dashboard Save Fallback Error]:', fallbackRes?.error || res.error);
+      alert(`Save failed: ${res.error}`);
+      dl.isReadyToSave = true;
+      if (speedCell) speedCell.textContent = '—';
+      renderDownloadsTable();
     } else {
       console.error('[ADL Dashboard Save Error]:', res.error);
       alert(`Save failed: ${res.error}`);
@@ -715,8 +757,12 @@ async function handleSaveDisk(id: string, btn: HTMLElement): Promise<void> {
     if (speedCell) speedCell.textContent = '—';
     renderDownloadsTable();
   } finally {
-    btn.classList.remove('loading');
-    (btn as HTMLButtonElement).disabled = false;
-    if (btnSpan) btnSpan.textContent = 'Save to Disk';
+    if (btn.isConnected) {
+      btn.classList.remove('loading');
+      (btn as HTMLButtonElement).disabled = false;
+      const curSvg = btn.querySelector('svg');
+      if (curSvg && origSvgHtml) curSvg.outerHTML = origSvgHtml;
+      if (btnSpan) btnSpan.textContent = 'Save to Disk';
+    }
   }
 }

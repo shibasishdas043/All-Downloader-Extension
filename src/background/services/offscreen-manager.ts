@@ -10,15 +10,23 @@ export interface PendingChromeDownload {
   safeFilename: string;
   fileSize: number;
   targetSavePath?: string;
+  startedAt?: number;
+  lastBytes?: number;
+  lastActivityAt?: number;
+  retryingTransient?: boolean;
 }
 
 let creatingOffscreenPromise: Promise<void> | null = null;
+let closingOffscreenPromise: Promise<void> | null = null;
 let activeAssemblies = 0;
 const activeRetainers = new Set<string>();
 let offscreenCooldownTimer: any = null;
 
 export function retainOffscreenAssembly(id?: string): void {
-  if (id) activeRetainers.add(id);
+  if (id) {
+    if (activeRetainers.has(id)) return;
+    activeRetainers.add(id);
+  }
   activeAssemblies++;
   if (offscreenCooldownTimer) {
     clearTimeout(offscreenCooldownTimer);
@@ -27,7 +35,10 @@ export function retainOffscreenAssembly(id?: string): void {
 }
 
 export function releaseOffscreenAssembly(id?: string): void {
-  if (id) activeRetainers.delete(id);
+  if (id) {
+    if (!activeRetainers.has(id)) return;
+    activeRetainers.delete(id);
+  }
   activeAssemblies = Math.max(0, activeAssemblies - 1);
 }
 
@@ -39,6 +50,9 @@ export async function ensureOffscreenDocument(): Promise<void> {
   if (offscreenCooldownTimer) {
     clearTimeout(offscreenCooldownTimer);
     offscreenCooldownTimer = null;
+  }
+  if (closingOffscreenPromise) {
+    await closingOffscreenPromise;
   }
   const path = 'src/offscreen/offscreen.html';
   const offscreenUrl = chrome.runtime.getURL(path);
@@ -78,6 +92,36 @@ export async function ensureOffscreenDocument(): Promise<void> {
   await creatingOffscreenPromise;
 }
 
+/** Force-recreates the offscreen document cleanly when its message channel drops. */
+export async function recreateOffscreenDocument(): Promise<void> {
+  if (offscreenCooldownTimer) {
+    clearTimeout(offscreenCooldownTimer);
+    offscreenCooldownTimer = null;
+  }
+  if (closingOffscreenPromise) {
+    await closingOffscreenPromise;
+  }
+  if (creatingOffscreenPromise) {
+    await creatingOffscreenPromise;
+  }
+  try {
+    if ('getContexts' in chrome.runtime) {
+      const contexts = await (chrome.runtime as any).getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+      });
+      if (contexts && contexts.length > 0 && chrome.offscreen?.closeDocument) {
+        closingOffscreenPromise = chrome.offscreen.closeDocument().catch(() => {}).finally(() => {
+          closingOffscreenPromise = null;
+        });
+        await closingOffscreenPromise;
+      }
+    }
+  } catch {
+    // Ignore close errors
+  }
+  await ensureOffscreenDocument();
+}
+
 export async function closeOffscreenDocumentIfIdle(hasPending: boolean): Promise<void> {
   if (hasPending || activeAssemblies > 0 || activeRetainers.size > 0) {
     if (offscreenCooldownTimer) {
@@ -92,18 +136,24 @@ export async function closeOffscreenDocumentIfIdle(hasPending: boolean): Promise
   offscreenCooldownTimer = setTimeout(async () => {
     offscreenCooldownTimer = null;
     if (activeAssemblies > 0 || activeRetainers.size > 0) return;
-    try {
-      if ('getContexts' in chrome.runtime) {
-        const contexts = await (chrome.runtime as any).getContexts({
-          contextTypes: ['OFFSCREEN_DOCUMENT'],
-        });
-        if (contexts && contexts.length > 0) {
-          await chrome.offscreen.closeDocument();
+    if (closingOffscreenPromise) return;
+    closingOffscreenPromise = (async () => {
+      try {
+        if ('getContexts' in chrome.runtime) {
+          const contexts = await (chrome.runtime as any).getContexts({
+            contextTypes: ['OFFSCREEN_DOCUMENT'],
+          });
+          if (contexts && contexts.length > 0) {
+            await chrome.offscreen.closeDocument();
+          }
         }
+      } catch {
+        // Ignore if already closed
+      } finally {
+        closingOffscreenPromise = null;
       }
-    } catch {
-      // Ignore if already closed
-    }
+    })();
+    await closingOffscreenPromise;
   }, 10_000);
 }
 

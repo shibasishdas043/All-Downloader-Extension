@@ -1,4 +1,4 @@
-import { MSG, DOWNLOAD_STATE, UI } from '../../shared/constants.js';
+import { MSG, DOWNLOAD_STATE, UI, MAX_CHUNKABLE_SIZE_BYTES } from '../../shared/constants.js';
 import { isValidUrl, safeCssEscape } from '../../shared/utils.js';
 import { streamChunksToDisk } from '../../shared/direct-saver.js';
 import { getChunkCount } from '../../background/storage.js';
@@ -228,7 +228,7 @@ export async function saveDlToDisk(id: string): Promise<void> {
       totalSize,
       dl.mimeType || undefined,
       (_written, _total, pct) => {
-        if (speedEl) speedEl.textContent = `Saving ${pct}%…`;
+        if (speedEl) speedEl.textContent = `Saving ${pct}%`;
         if (fillEl)  fillEl.style.width = `${pct}%`;
       }
     );
@@ -243,6 +243,29 @@ export async function saveDlToDisk(id: string): Promise<void> {
       updateStatusBar();
     } else if (res.cancelled) {
       if (speedEl) speedEl.textContent = 'Ready to Save';
+    } else if (res.isCorrupted) {
+      console.error('[ADL Save to Disk Integrity Error]:', res.error);
+      dl.errorMessage = res.error;
+      alert(`Corrupted Download: ${res.error}`);
+      dl.isReadyToSave = true;
+      if (speedEl) speedEl.textContent = 'Corrupted — Retry';
+      updateItem(id);
+    } else if (res.isFileLockError && totalSize > 0 && totalSize < MAX_CHUNKABLE_SIZE_BYTES) {
+      if (speedEl) speedEl.textContent = 'Saving…';
+      const fallbackRes = await sendMsg({ type: MSG.SAVE_VIA_BROWSER, id });
+      if (fallbackRes?.ok) {
+        dl.isReadyToSave = false;
+        dl.state = DOWNLOAD_STATE.MERGING;
+        dl.status = DOWNLOAD_STATE.MERGING;
+        updateItem(id);
+        updateStatusBar();
+        return;
+      }
+      console.error('[ADL Save to Disk Fallback Error]:', fallbackRes?.error || res.error);
+      alert(`Save failed: ${res.error}`);
+      dl.isReadyToSave = true;
+      if (speedEl) speedEl.textContent = 'Ready to Save';
+      updateItem(id);
     } else {
       console.error('[ADL Save to Disk Error]:', res.error);
       alert(`Save failed: ${res.error}`);

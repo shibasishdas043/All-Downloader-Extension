@@ -351,9 +351,21 @@ export async function saveChunk(
         totalSize: meta.totalSize,
       } : {}),
     };
+    let settled = false;
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB saveChunk failed')));
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    tx.onabort = () => finishErr(tx.error || new Error('IndexedDB transaction aborted while saving chunk'));
+    tx.onerror = () => finishErr(tx.error || new Error('IndexedDB transaction error while saving chunk'));
     const req   = store.put(record);
-    req.onsuccess = () => resolve();
-    req.onerror   = (e) => reject((e.target as IDBRequest).error);
+    req.onerror   = (e) => finishErr((e.target as IDBRequest).error);
   });
 }
 
@@ -403,28 +415,46 @@ export async function loadAllChunks(downloadId: string, count: number): Promise<
     const tx = db.transaction(IDB_STORE, 'readonly');
     const store = tx.objectStore(IDB_STORE);
     const results: (ArrayBuffer | Blob)[] = new Array(count);
+    let expectedGeneration: string | undefined;
     let loaded = 0;
-    let failed = false;
+    let settled = false;
 
     if (count <= 0) {
       resolve([]);
       return;
     }
 
+    const failTx = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB chunk read failed')));
+    };
+
+    tx.onabort = () => failTx(tx.error || new Error('IndexedDB transaction aborted while loading chunks'));
+    tx.onerror = () => failTx(tx.error || new Error('IndexedDB transaction error while loading chunks'));
+
     for (let i = 0; i < count; i++) {
       const req = store.get(`${downloadId}_${i}`);
       req.onsuccess = () => {
-        if (failed) return;
+        if (settled) return;
         const res = req.result;
+        if (res?.generation) {
+          if (!expectedGeneration) {
+            expectedGeneration = res.generation;
+          } else if (res.generation !== expectedGeneration) {
+            failTx(new Error(`Chunk integrity mismatch: segment ${i} came from a different download attempt`));
+            return;
+          }
+        }
         results[i] = res?.buffer || res?.blob;
         loaded++;
         if (loaded === count) {
+          settled = true;
           resolve(results);
         }
       };
       req.onerror = (e) => {
-        failed = true;
-        reject((e.target as IDBRequest).error);
+        failTx((e.target as IDBRequest).error);
       };
     }
   });
@@ -437,6 +467,21 @@ export async function clearChunks(downloadId: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(IDB_STORE, 'readwrite');
     const store = tx.objectStore(IDB_STORE);
+    let settled = false;
+
+    const failTx = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB clearChunks failed')));
+    };
+
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    tx.onabort = () => failTx(tx.error || new Error('IndexedDB transaction aborted while clearing chunks'));
+    tx.onerror = () => failTx(tx.error || new Error('IndexedDB transaction error while clearing chunks'));
 
     if (store.indexNames.contains('by_download')) {
       const index = store.index('by_download');
@@ -446,11 +491,9 @@ export async function clearChunks(downloadId: string): Promise<void> {
         if (cursor) {
           store.delete(cursor.primaryKey);
           cursor.continue();
-        } else {
-          resolve();
         }
       };
-      req.onerror = () => reject(req.error);
+      req.onerror = () => failTx(req.error);
     } else {
       // Fallback for pre-index schemas
       const req = store.openCursor();
@@ -461,11 +504,9 @@ export async function clearChunks(downloadId: string): Promise<void> {
             cursor.delete();
           }
           cursor.continue();
-        } else {
-          resolve();
         }
       };
-      req.onerror = (e) => reject((e.target as IDBRequest).error);
+      req.onerror = (e) => failTx((e.target as IDBRequest).error);
     }
   });
 }

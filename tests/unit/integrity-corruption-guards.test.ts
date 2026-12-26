@@ -10,6 +10,7 @@ import { probeUrl } from '../../src/background/download-engine/probe.ts';
 import { DownloadCoordinator } from '../../src/background/services/download-coordinator.ts';
 import * as storage from '../../src/background/storage.ts';
 import { DEFAULT_SETTINGS, DOWNLOAD_STATE } from '../../src/shared/constants.ts';
+import { inspectBinaryIntegrity } from '../../src/shared/archive-integrity.ts';
 import type { DownloadItem } from '../../src/shared/types.ts';
 
 vi.mock('../../src/background/storage.ts', () => ({
@@ -245,5 +246,120 @@ describe('Zero-Corruption Downloader Integrity Guards', () => {
     const updated = coord.downloadCache.get(dl.id);
     expect(updated?.status).toBe(DOWNLOAD_STATE.PAUSED);
     expect(updated?.isReadyToSave).toBe(true);
+  });
+
+  test('fetchSegmentOnce rejects HTTP 206 with non-identity Content-Encoding via RangeNotSupportedError', async () => {
+    globalThis.fetch = vi.fn(async () => new Response(makeStream(new Uint8Array(500)), {
+      status: 206,
+      headers: {
+        'Content-Type': 'application/zip',
+        'Content-Range': 'bytes 0-499/1000',
+        'Content-Encoding': 'gzip',
+      },
+    })) as any;
+
+    await expect(fetchSegmentOnce({
+      download: makeDownload({ etag: undefined }),
+      seg: { index: 0, start: 0, end: 499, received: 0, done: false },
+      totalSize: 1000,
+      controller: new AbortController(),
+      throttle: async () => {},
+      progress: { received: 0, total: 1000, lastBroadcast: 0 },
+      emit: () => {},
+    })).rejects.toBeInstanceOf(RangeNotSupportedError);
+  });
+
+  test('fetchSegmentOnce rejects HTTP 206 without Content-Range header via RangeNotSupportedError', async () => {
+    globalThis.fetch = vi.fn(async () => new Response(makeStream(new Uint8Array(500)), {
+      status: 206,
+      headers: {
+        'Content-Type': 'application/zip',
+      },
+    })) as any;
+
+    await expect(fetchSegmentOnce({
+      download: makeDownload({ etag: undefined }),
+      seg: { index: 1, start: 500, end: 999, received: 0, done: false },
+      totalSize: 1000,
+      controller: new AbortController(),
+      throttle: async () => {},
+      progress: { received: 0, total: 1000, lastBroadcast: 0 },
+      emit: () => {},
+    })).rejects.toBeInstanceOf(RangeNotSupportedError);
+  });
+
+  test('executeSingleDownload rejects HTML error trap disguised as application/octet-stream and size-shrink redirects', async () => {
+    const htmlBytes = new TextEncoder().encode('<!DOCTYPE html><html><body>Expired link</body></html>');
+    globalThis.fetch = vi.fn(async () => new Response(makeStream(htmlBytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(htmlBytes.byteLength),
+      },
+    })) as any;
+
+    await expect(executeSingleDownload({
+      download: makeDownload({ filesize: 0 }),
+      controller: new AbortController(),
+      throttle: async () => {},
+      progress: { received: 0, total: 0, lastBroadcast: 0 },
+      emit: () => {},
+    })).rejects.toThrow(/HTML\/text error payload/i);
+
+    const textErr = new TextEncoder().encode('rate limit exceeded');
+    globalThis.fetch = vi.fn(async () => {
+      const r = new Response(makeStream(textErr), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain',
+          'Content-Length': String(textErr.byteLength),
+        },
+      });
+      Object.defineProperty(r, 'redirected', { value: true });
+      return r;
+    }) as any;
+
+    await expect(executeSingleDownload({
+      download: makeDownload({ filesize: 50_000_000 }),
+      controller: new AbortController(),
+      throttle: async () => {},
+      progress: { received: 0, total: 50_000_000, lastBroadcast: 0 },
+      emit: () => {},
+    })).rejects.toThrow(/unexpected text\/plain response/i);
+  });
+
+  test('inspectBinaryIntegrity detects corrupt/truncated .zip archives and accepts valid ZIP with EOCD', () => {
+    const garbage = new Uint8Array(2048);
+    garbage.fill(0xaa);
+    const badHeader = inspectBinaryIntegrity({
+      filename: 'Topaz.zip',
+      totalBytes: garbage.byteLength,
+      headBytes: garbage.subarray(0, 64),
+      tailBytes: garbage,
+    });
+    expect(badHeader.ok).toBe(false);
+    expect(badHeader.reason).toContain('missing ZIP header');
+
+    const truncatedZip = new Uint8Array(2048);
+    truncatedZip.set([0x50, 0x4b, 0x03, 0x04], 0);
+    const noEocd = inspectBinaryIntegrity({
+      filename: 'Topaz.zip',
+      totalBytes: truncatedZip.byteLength,
+      headBytes: truncatedZip.subarray(0, 64),
+      tailBytes: truncatedZip,
+    });
+    expect(noEocd.ok).toBe(false);
+    expect(noEocd.reason).toContain('End-of-Central-Directory');
+
+    const validZip = new Uint8Array(2048);
+    validZip.set([0x50, 0x4b, 0x03, 0x04], 0);
+    validZip.set([0x50, 0x4b, 0x05, 0x06], 2048 - 22);
+    const ok = inspectBinaryIntegrity({
+      filename: 'Topaz.zip',
+      totalBytes: validZip.byteLength,
+      headBytes: validZip.subarray(0, 64),
+      tailBytes: validZip,
+    });
+    expect(ok.ok).toBe(true);
   });
 });

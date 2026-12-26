@@ -142,3 +142,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
   return true;
 });
+
+if (chrome.runtime?.onConnect) {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (port.name === 'adl-ui-keepalive') {
+      port.onMessage.addListener(() => {
+        /* periodic UI heartbeat keeps MV3 service worker awake during active saves */
+      });
+    }
+  });
+}

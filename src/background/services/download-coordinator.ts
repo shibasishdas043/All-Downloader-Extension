@@ -19,7 +19,7 @@ import type { DownloadItem, ExtensionSettings, DownloadState } from '../../share
 import { sanitizeFilename, buildSavePath, escapeRegex } from './path-sanitizer.js';
 import { updateBadge, broadcastMessage, showNotification } from './badge-manager.js';
 import {
-  ensureOffscreenDocument, closeOffscreenDocumentIfIdle,
+  ensureOffscreenDocument, recreateOffscreenDocument, closeOffscreenDocumentIfIdle,
   cleanupPendingChromeDownload, revokeBlobUrl,
   retainOffscreenAssembly, releaseOffscreenAssembly,
   type PendingChromeDownload
@@ -29,6 +29,7 @@ import { RightClickDetector, urlsMatch, getFilename } from './right-click-detect
 import { keepAliveGuard } from './keep-alive.js';
 import { RoutingEngine, buildRoutingContext } from './routing-engine.js';
 import { resolveDownloadRoute, type SmartRoutingResolution } from './smart-routing-resolver.js';
+import { inspectBinaryIntegrity, extractHeadBytes, extractTailBytesFromChunks } from '../../shared/archive-integrity.js';
 
 
 export interface AddDownloadOptions {
@@ -51,6 +52,9 @@ export class DownloadCoordinator {
   public nativeStreamDownloads = new Map<number, string>();
   public extensionToChromeMap = new Map<string, number>();
   private nativeStreamPollTimer: any = null;
+  private pendingSavePollTimer: any = null;
+  private pendingSaveMeta = new Map<number, { startedAt: number; lastBytes: number; lastActivityAt: number; retryingTransient?: boolean }>();
+  private handlingChromeChanges = new Set<number>();
   public rightClickDetector = new RightClickDetector();
   public queue: QueueManager;
   public rateLimiter: RateLimiter;
@@ -60,6 +64,8 @@ export class DownloadCoordinator {
   public onIdle?: () => void;
   public static readonly MAX_AUTO_RETRIES = 5;
   public static readonly AUTO_RETRY_DELAYS = [3_000, 8_000, 20_000, 60_000, 120_000];
+  public static readonly OFFSCREEN_ASSEMBLY_TIMEOUT_MS = 120_000;
+  public static readonly PENDING_SAVE_STALL_TIMEOUT_MS = 120_000;
 
   public isNetworkError(msg: string): boolean {
     if (!msg) return false;
@@ -173,24 +179,30 @@ export class DownloadCoordinator {
           return dl;
         }
       } else if (currentStatus === DOWNLOAD_STATE.PAUSED) {
-        // A paused download can only become CONNECTING or QUEUED (via explicit user RESUME/RETRY) or CANCELLED/ERROR
+        const allowFromPaused = Boolean(extra.allowFromPaused);
+        // A paused download can only become CONNECTING or QUEUED (via explicit user RESUME/RETRY),
+        // CANCELLED/ERROR, or MERGING/VERIFYING when explicitly resuming a save to disk.
         const activeStates: DownloadState[] = [
           DOWNLOAD_STATE.DOWNLOADING as DownloadState,
           DOWNLOAD_STATE.MERGING as DownloadState,
           DOWNLOAD_STATE.VERIFYING as DownloadState,
         ];
-        if (activeStates.includes(state)) {
+        if (
+          activeStates.includes(state) &&
+          !(allowFromPaused && (state === DOWNLOAD_STATE.MERGING || state === DOWNLOAD_STATE.VERIFYING))
+        ) {
           return dl;
         }
       }
     }
 
+    const { allowFromPaused: _afp, ...cleanExtra } = extra;
     const updated: DownloadItem = {
       ...dl,
       id,
       status: state,
       state,
-      ...extra,
+      ...cleanExtra,
     };
     this.downloadCache.set(id, updated);
     await upsertDownload(updated);
@@ -452,6 +464,9 @@ export class DownloadCoordinator {
           const dlExpectedHash = dl.hashExpected || (this.downloadCache.get(id) as any)?.hashExpected || null;
           const shouldVerify = Boolean(this.settings.verifyIntegrity && dlExpectedHash);
 
+          // Pre-save O(1) structural & generation consistency check across stored chunks
+          await this.verifyCompletedChunksIntegrity(id, result.chunkCount, actualSize, finalFilename, result.mimeType || dl.mimeType);
+
           if (shouldVerify) {
             await this.updateState(id, DOWNLOAD_STATE.VERIFYING as DownloadState, {
               total: actualSize,
@@ -540,127 +555,75 @@ export class DownloadCoordinator {
           }
 
           // Mark download as merging/saving to disk automatically via chrome.downloads.download
-          await this.updateState(id, DOWNLOAD_STATE.MERGING as DownloadState, {
-            category: resolvedCategory,
-            mimeType: resolvedMime,
-            total: actualSize,
-            filesize: actualSize,
-            received: actualSize,
-            receivedBytes: actualSize,
-            totalChunks: result.chunkCount,
-            chunkCount: result.chunkCount,
-            savePath: finalSavePath,
-            filename: finalSafeFilename,
-          });
-
-          // 1. Ensure Offscreen Document is active and retain assembly slot for this download
-          retainOffscreenAssembly(id);
-          await ensureOffscreenDocument();
-
-          // 2. Request Offscreen Document to create Blob URL from IndexedDB chunks (and compute hash if requested)
-          const response: any = await chrome.runtime.sendMessage({
-            type: MSG.OFFSCREEN_CREATE_BLOB_URL,
-            downloadId: id,
-            chunkCount: result.chunkCount,
-            mimeType: result.mimeType,
-            verifyHash: shouldVerify,
-            expectedSize: actualSize,
-          });
-
-          if (!response || !response.success || !response.blobUrl) {
-            throw new Error(response?.error || 'Failed to assemble download chunks in offscreen document');
-          }
-
-          const actualHash = response.sha256 || null;
-          const currentDl = this.downloadCache.get(id) || dl;
-          const expectedHash = currentDl.hashExpected || null;
-          let verified: boolean | null = null;
-
-          if (actualHash) {
-            if (expectedHash) {
-              verified = actualHash.toLowerCase() === expectedHash.toLowerCase();
-              if (!verified) {
-                revokeBlobUrl(response.blobUrl);
-                throw new Error(`Integrity check failed: SHA-256 mismatch (expected ${expectedHash}, got ${actualHash})`);
-              }
-            } else {
-              verified = true;
-            }
-          }
-
-          const blobUrl = response.blobUrl;
-          this.ownBlobUrls.add(blobUrl);
-          this.pendingBlobSaves.set(blobUrl, {
-            id,
-            targetSavePath: finalSavePath,
-            safeFilename: finalSafeFilename,
-            fileSize: actualSize,
-          });
-
-          // Update with final MIME type, category, integrity verification, verified file size, and total chunks
-          await this.updateState(id, DOWNLOAD_STATE.MERGING as DownloadState, {
-            category: resolvedCategory,
-            mimeType: resolvedMime,
-            hashActual: actualHash,
-            hashVerified: verified,
-            total: actualSize,
-            filesize: actualSize,
-            received: actualSize,
-            receivedBytes: actualSize,
-            totalChunks: result.chunkCount,
-            chunkCount: result.chunkCount,
-            savePath: finalSavePath,
-            filename: finalSafeFilename,
-          });
-
-          // 3. Initiate save via chrome.downloads.download() from the service worker.
-          // Using the Downloads API directly (instead of <a>.click() in the offscreen doc) avoids
-          // renderer-process ownership issues with large blob URLs on Windows that cause FILE_TRANSIENT_ERROR.
+          keepAliveGuard.retain();
           try {
-            await new Promise<void>((resolve, reject) => {
-              chrome.downloads.download(
-                { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
-                (downloadId) => {
-                  if (chrome.runtime.lastError || !downloadId) {
-                    reject(new Error(chrome.runtime.lastError?.message || 'chrome.downloads.download returned no ID'));
-                  } else {
-                    this.extensionToChromeMap.set(id, downloadId);
-                    if (!this.pendingChromeDownloads.has(downloadId)) {
-                      keepAliveGuard.retain();
-                      this.pendingChromeDownloads.set(downloadId, {
-                        id,
-                        blobUrl,
-                        safeFilename: finalSafeFilename,
-                        fileSize: actualSize,
-                        targetSavePath: finalSavePath,
-                      });
-                    }
-                    resolve();
-                  }
-                }
-              );
+            await this.updateState(id, DOWNLOAD_STATE.MERGING as DownloadState, {
+              category: resolvedCategory,
+              mimeType: resolvedMime,
+              total: actualSize,
+              filesize: actualSize,
+              received: actualSize,
+              receivedBytes: actualSize,
+              totalChunks: result.chunkCount,
+              chunkCount: result.chunkCount,
+              savePath: finalSavePath,
+              filename: finalSafeFilename,
+              chromeDownloadId: undefined as any,
             });
-          } catch (dlErr) {
-            this.pendingBlobSaves.delete(blobUrl);
-            this.ownBlobUrls.delete(blobUrl);
-            revokeBlobUrl(blobUrl);
-            throw dlErr;
+            broadcastMessage({
+              type: MSG.DOWNLOAD_PROGRESS,
+              id,
+              state: DOWNLOAD_STATE.MERGING,
+              total: actualSize,
+              filesize: actualSize,
+              received: actualSize,
+              receivedBytes: actualSize,
+              percent: 100,
+              progress: 100,
+              speed: 0,
+              eta: 0,
+            });
+
+            const { blobUrl, actualHash, verified, blobSize } = await this.assembleAndVerifyBlob({
+              id,
+              chunkCount: result.chunkCount,
+              filename: finalSafeFilename,
+              mimeType: result.mimeType,
+              shouldVerify,
+              expectedSize: actualSize,
+              expectedHash: (this.downloadCache.get(id) || dl).hashExpected || null,
+            });
+            const verifiedBlobSize = blobSize || actualSize;
+
+            // Update with final MIME type, category, integrity verification, verified file size, and total chunks
+            await this.updateState(id, DOWNLOAD_STATE.MERGING as DownloadState, {
+              category: resolvedCategory,
+              mimeType: resolvedMime,
+              hashActual: actualHash,
+              hashVerified: verified,
+              total: verifiedBlobSize,
+              filesize: verifiedBlobSize,
+              received: verifiedBlobSize,
+              receivedBytes: verifiedBlobSize,
+              totalChunks: result.chunkCount,
+              chunkCount: result.chunkCount,
+              savePath: finalSavePath,
+              filename: finalSafeFilename,
+            });
+
+            await this.startChromeBlobSave({
+              id,
+              blobUrl,
+              finalSavePath,
+              finalSafeFilename,
+              actualSize: verifiedBlobSize,
+            });
+          } finally {
+            keepAliveGuard.release();
           }
         } catch (err: any) {
           console.error('[ADL] onComplete error:', err);
-          releaseOffscreenAssembly(id);
-          await this.updateState(id, DOWNLOAD_STATE.PAUSED as DownloadState, {
-            error: null,
-            errorMessage: `Save interrupted: ${err?.message || err}. Click Resume to retry saving.`,
-            percent: 100,
-            progress: 100,
-          } as any);
-          this.queue.markDone(id);
-          broadcastMessage({
-            type: MSG.DOWNLOAD_PAUSED,
-            id,
-            errorMessage: `Save interrupted. Click Resume to retry.`,
-          });
+          await this.handleSaveFailure(id, err);
         }
       },
       async (id, errorMsg) => {
@@ -775,12 +738,12 @@ export class DownloadCoordinator {
     );
   }
 
-  public async saveExistingDownloadToDisk(dl: DownloadItem): Promise<void> {
+  public async saveExistingDownloadToDisk(dl: DownloadItem, forceBrowserBlobSave = false): Promise<void> {
     const id = dl.id;
     try {
       const actualSize = dl.filesize || dl.receivedBytes || 0;
       const LARGE_FILE_THRESHOLD_BYTES = 1.5 * 1024 * 1024 * 1024; // 1.5 GB
-      if (actualSize >= LARGE_FILE_THRESHOLD_BYTES || (dl as any).isReadyToSave) {
+      if (actualSize >= LARGE_FILE_THRESHOLD_BYTES || ((dl as any).isReadyToSave && !forceBrowserBlobSave)) {
         await this.updateState(id, DOWNLOAD_STATE.PAUSED as DownloadState, {
           percent: 100,
           progress: 100,
@@ -798,126 +761,409 @@ export class DownloadCoordinator {
         return;
       }
 
-      await this.updateState(id, DOWNLOAD_STATE.MERGING as DownloadState, {
-        isReadyToSave: false,
-      });
-      const safeFilename = sanitizeFilename(dl.filename);
-      const resolvedCategory = dl.category || detectCategory(safeFilename, dl.mimeType || undefined);
-      const categoryFolder = CATEGORY_FOLDER_NAMES[resolvedCategory] || 'Other';
-      const routeRes = this.resolveSavePath(
-        dl.resolvedUrl || dl.url,
-        safeFilename,
-        resolvedCategory,
-        categoryFolder,
-        dl.pageTitle,
-        dl.referrer,
-        dl.mimeType,
-      );
-      const savePath = routeRes.savePath;
-      if (routeRes.smartBadge) {
-        dl.smartBadge = routeRes.smartBadge;
-        dl.smartCategory = routeRes.smartBadge.label;
-        dl.smartFolder = routeRes.smartBadge.folder;
-        dl.smartShelfKey = routeRes.smartBadge.shelfKey;
-      }
-      let chunkCount = dl.totalChunks || (dl as any).chunkCount || 0;
-      if (!chunkCount || chunkCount <= 0) {
-        try {
-          if (typeof storageModule.getChunkCount === 'function') {
-            chunkCount = await storageModule.getChunkCount(id);
-          }
-        } catch {
-          // Ignore partial storage mocks in unit tests
-        }
-      }
-      if (!chunkCount || chunkCount <= 0) {
-        chunkCount = 1;
-      }
-
-
-      retainOffscreenAssembly(id);
-      await ensureOffscreenDocument();
-
-      const shouldVerify = Boolean(this.settings.verifyIntegrity && dl.hashExpected);
-
-      // 1. Create the zero-copy blob in the offscreen document
-      const response = await chrome.runtime.sendMessage({
-        type: MSG.OFFSCREEN_CREATE_BLOB_URL,
-        downloadId: id,
-        chunkCount,
-        mimeType: dl.mimeType || 'application/octet-stream',
-        verifyHash: shouldVerify,
-        expectedSize: actualSize,
-      });
-
-      if (!response || !response.success || !response.blobUrl) {
-        throw new Error(response?.error || 'Failed to create blob in offscreen document');
-      }
-
-      if (shouldVerify && response.sha256 && dl.hashExpected) {
-        if (response.sha256.toLowerCase() !== dl.hashExpected.toLowerCase()) {
-          revokeBlobUrl(response.blobUrl);
-          throw new Error(`Integrity check failed: SHA-256 mismatch (expected ${dl.hashExpected}, got ${response.sha256})`);
-        }
-      }
-
-      const blobUrl = response.blobUrl;
-      // 2. Pre-register the blob URL in the background service worker BEFORE clicking
-      this.ownBlobUrls.add(blobUrl);
-      this.pendingBlobSaves.set(blobUrl, {
-        id,
-        targetSavePath: savePath,
-        safeFilename: routeRes.filename ? sanitizeFilename(routeRes.filename) : safeFilename,
-        fileSize: actualSize,
-      });
-
-      // 3. Initiate save via chrome.downloads.download() from the service worker.
-      // Using the Downloads API directly avoids renderer-side blob URL ownership issues
-      // that cause FILE_TRANSIENT_ERROR for large files (2+ GB) on Windows.
+      keepAliveGuard.retain();
       try {
-        await new Promise<void>((resolve, reject) => {
-          chrome.downloads.download(
-            { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
-            (downloadId) => {
-              if (chrome.runtime.lastError || !downloadId) {
-                reject(new Error(chrome.runtime.lastError?.message || 'chrome.downloads.download returned no ID'));
-              } else {
-                this.extensionToChromeMap.set(id, downloadId);
-                if (!this.pendingChromeDownloads.has(downloadId)) {
-                  keepAliveGuard.retain();
-                  this.pendingChromeDownloads.set(downloadId, {
-                    id,
-                    blobUrl,
-                    safeFilename: routeRes.filename ? sanitizeFilename(routeRes.filename) : safeFilename,
-                    fileSize: actualSize,
-                    targetSavePath: savePath,
-                  });
-                }
-                resolve();
-              }
-            }
-          );
+        await this.updateState(id, DOWNLOAD_STATE.MERGING as DownloadState, {
+          isReadyToSave: false,
+          allowFromPaused: true,
+          chromeDownloadId: undefined as any,
         });
-      } catch (dlErr) {
-        this.pendingBlobSaves.delete(blobUrl);
-        this.ownBlobUrls.delete(blobUrl);
-        revokeBlobUrl(blobUrl);
-        throw dlErr;
+        broadcastMessage({
+          type: MSG.DOWNLOAD_PROGRESS,
+          id,
+          state: DOWNLOAD_STATE.MERGING,
+          total: actualSize,
+          filesize: actualSize,
+          received: actualSize,
+          receivedBytes: actualSize,
+          percent: 100,
+          progress: 100,
+          speed: 0,
+          eta: 0,
+        });
+        const safeFilename = sanitizeFilename(dl.filename);
+        const resolvedCategory = dl.category || detectCategory(safeFilename, dl.mimeType || undefined);
+        const categoryFolder = CATEGORY_FOLDER_NAMES[resolvedCategory] || 'Other';
+        const routeRes = this.resolveSavePath(
+          dl.resolvedUrl || dl.url,
+          safeFilename,
+          resolvedCategory,
+          categoryFolder,
+          dl.pageTitle,
+          dl.referrer,
+          dl.mimeType,
+        );
+        const savePath = routeRes.savePath;
+        if (routeRes.smartBadge) {
+          dl.smartBadge = routeRes.smartBadge;
+          dl.smartCategory = routeRes.smartBadge.label;
+          dl.smartFolder = routeRes.smartBadge.folder;
+          dl.smartShelfKey = routeRes.smartBadge.shelfKey;
+        }
+        let chunkCount = dl.totalChunks || (dl as any).chunkCount || 0;
+        if (!chunkCount || chunkCount <= 0) {
+          try {
+            if (typeof storageModule.getChunkCount === 'function') {
+              chunkCount = await storageModule.getChunkCount(id);
+            }
+          } catch {
+            // Ignore partial storage mocks in unit tests
+          }
+        }
+        if (!chunkCount || chunkCount <= 0) {
+          chunkCount = 1;
+        }
+
+        const shouldVerify = Boolean(this.settings.verifyIntegrity && dl.hashExpected);
+        const { blobUrl, blobSize } = await this.assembleAndVerifyBlob({
+          id,
+          chunkCount,
+          filename: safeFilename,
+          mimeType: dl.mimeType || 'application/octet-stream',
+          shouldVerify,
+          expectedSize: actualSize,
+          expectedHash: dl.hashExpected || null,
+        });
+
+        const resolvedSafeName = routeRes.filename ? sanitizeFilename(routeRes.filename) : safeFilename;
+        await this.startChromeBlobSave({
+          id,
+          blobUrl,
+          finalSavePath: savePath,
+          finalSafeFilename: resolvedSafeName,
+          actualSize: blobSize || actualSize,
+        });
+      } finally {
+        keepAliveGuard.release();
       }
     } catch (err: any) {
-      releaseOffscreenAssembly(id);
-      await this.updateState(id, DOWNLOAD_STATE.PAUSED as DownloadState, {
-        error: null,
-        errorMessage: `Save interrupted: ${err?.message || 'unknown error'}. Click Resume to retry saving.`,
-        percent: 100,
-        progress: 100,
+      await this.handleSaveFailure(id, err);
+    }
+  }
+
+  private async verifyCompletedChunksIntegrity(
+    downloadId: string,
+    chunkCount: number,
+    expectedTotalSize: number,
+    filename: string,
+    mimeType?: string | null
+  ): Promise<void> {
+    if (!chunkCount || chunkCount <= 0) return;
+
+    let loadChunkRecordFn: ((id: string, idx: number) => Promise<any>) | undefined;
+    let loadChunkFn: ((id: string, idx: number) => Promise<any>) | undefined;
+    try {
+      const recFn = (storageModule as any).loadChunkRecord;
+      if (typeof recFn === 'function') loadChunkRecordFn = recFn;
+    } catch {
+      loadChunkRecordFn = undefined;
+    }
+    try {
+      const chFn = (storageModule as any).loadChunk;
+      if (typeof chFn === 'function') loadChunkFn = chFn;
+    } catch {
+      loadChunkFn = undefined;
+    }
+
+    if (!loadChunkRecordFn && !loadChunkFn) {
+      return;
+    }
+
+    const getChunk = async (idx: number): Promise<ArrayBuffer | Blob | null> => {
+      if (loadChunkRecordFn) {
+        const rec = await loadChunkRecordFn(downloadId, idx);
+        if (rec) return rec.buffer || rec.blob || null;
+      }
+      if (loadChunkFn) {
+        return (await loadChunkFn(downloadId, idx)) || null;
+      }
+      return null;
+    };
+
+    const chunk0 = await getChunk(0);
+    if (!chunk0) {
+      // Partial unit test mocks without chunk storage populated
+      return;
+    }
+
+    // Check generation consistency if chunk records carry generation tags
+    if (loadChunkRecordFn) {
+      let expectedGen: string | undefined;
+      for (let i = 0; i < chunkCount; i++) {
+        const rec = await loadChunkRecordFn(downloadId, i);
+        if (rec?.generation) {
+          if (!expectedGen) expectedGen = rec.generation;
+          else if (rec.generation !== expectedGen) {
+            const err = new Error(`Chunk integrity check failed: segment ${i + 1} came from an incompatible download attempt.`);
+            (err as any).isIntegrityFailure = true;
+            throw err;
+          }
+        }
+      }
+    }
+
+    const headBytes = await extractHeadBytes(chunk0);
+    const tailBytes = await extractTailBytesFromChunks(getChunk, chunkCount);
+    const check = inspectBinaryIntegrity({
+      filename,
+      mimeType,
+      totalBytes: expectedTotalSize,
+      headBytes,
+      tailBytes,
+    });
+    if (!check.ok) {
+      const err = new Error(check.reason || `Archive integrity check failed for "${filename}".`);
+      (err as any).isIntegrityFailure = true;
+      throw err;
+    }
+  }
+
+  private async handleSaveFailure(id: string, err: any): Promise<void> {
+    releaseOffscreenAssembly(id);
+    if (err?.isIntegrityFailure || String(err?.message || '').includes('SHA-256 mismatch')) {
+      const errMsg = err?.message || 'Integrity check failed';
+      await clearChunks(id);
+      await this.updateState(id, DOWNLOAD_STATE.ERROR as DownloadState, {
+        hashVerified: false,
+        isReadyToSave: false,
+        error: errMsg,
+        errorMessage: errMsg,
       } as any);
       this.queue.markDone(id);
       broadcastMessage({
-        type: MSG.DOWNLOAD_PAUSED,
+        type: MSG.DOWNLOAD_ERROR,
         id,
-        errorMessage: `Save interrupted. Click Resume to retry.`,
+        error: errMsg,
       });
+      return;
+    }
+    const msg = `Save interrupted: ${err?.message || 'unknown error'}. Click "Save to Disk" or Resume to retry saving.`;
+    await this.updateState(id, DOWNLOAD_STATE.PAUSED as DownloadState, {
+      error: null,
+      errorMessage: msg,
+      percent: 100,
+      progress: 100,
+      isReadyToSave: true,
+      preservedAt: Date.now(),
+    } as any);
+    this.queue.markDone(id);
+    broadcastMessage({
+      type: MSG.DOWNLOAD_PAUSED,
+      id,
+      isReadyToSave: true,
+      errorMessage: msg,
+    });
+  }
+
+  private isOffscreenDisconnectError(err: any): boolean {
+    const msg = String(err?.message || err || '');
+    return (
+      msg.includes('Receiving end does not exist') ||
+      msg.includes('Could not establish connection') ||
+      msg.includes('message port closed') ||
+      msg.includes('message channel closed')
+    );
+  }
+
+  private requestOffscreenBlobUrl(params: {
+    id: string;
+    chunkCount: number;
+    filename?: string;
+    mimeType: string;
+    shouldVerify: boolean;
+    expectedSize: number;
+  }): Promise<any> {
+    let timer: any = null;
+    return Promise.race([
+      chrome.runtime.sendMessage({
+        type: MSG.OFFSCREEN_CREATE_BLOB_URL,
+        downloadId: params.id,
+        chunkCount: params.chunkCount,
+        filename: params.filename,
+        mimeType: params.mimeType,
+        verifyHash: params.shouldVerify,
+        expectedSize: params.expectedSize,
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Offscreen file assembly timed out'));
+        }, DownloadCoordinator.OFFSCREEN_ASSEMBLY_TIMEOUT_MS);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  private async assembleAndVerifyBlob(params: {
+    id: string;
+    chunkCount: number;
+    filename?: string;
+    mimeType?: string;
+    shouldVerify: boolean;
+    expectedSize: number;
+    expectedHash: string | null;
+  }): Promise<{ blobUrl: string; actualHash: string | null; verified: boolean | null; blobSize: number }> {
+    const { id, chunkCount, filename, mimeType, shouldVerify, expectedSize, expectedHash } = params;
+    retainOffscreenAssembly(id);
+    keepAliveGuard.retain();
+    try {
+      await ensureOffscreenDocument();
+
+      let response: any;
+      try {
+        response = await this.requestOffscreenBlobUrl({
+          id,
+          chunkCount,
+          filename,
+          mimeType: mimeType || 'application/octet-stream',
+          shouldVerify,
+          expectedSize,
+        });
+      } catch (err: any) {
+        if (!this.isOffscreenDisconnectError(err)) {
+          throw err;
+        }
+        await recreateOffscreenDocument();
+        response = await this.requestOffscreenBlobUrl({
+          id,
+          chunkCount,
+          filename,
+          mimeType: mimeType || 'application/octet-stream',
+          shouldVerify,
+          expectedSize,
+        });
+      }
+
+      if (!response || !response.success || !response.blobUrl) {
+        const err = new Error(response?.error || 'Failed to assemble download chunks in offscreen document');
+        if (response?.isIntegrityFailure) {
+          (err as any).isIntegrityFailure = true;
+        }
+        throw err;
+      }
+
+      const actualHash = response.sha256 || null;
+      let verified: boolean | null = null;
+
+      if (actualHash) {
+        if (expectedHash) {
+          verified = actualHash.toLowerCase() === expectedHash.toLowerCase();
+          if (!verified) {
+            revokeBlobUrl(response.blobUrl);
+            const err = new Error(`Integrity check failed: SHA-256 mismatch (expected ${expectedHash}, got ${actualHash})`);
+            (err as any).isIntegrityFailure = true;
+            throw err;
+          }
+        } else {
+          verified = true;
+        }
+      }
+
+      return {
+        blobUrl: response.blobUrl,
+        actualHash,
+        verified,
+        blobSize: typeof response.size === 'number' && response.size > 0 ? response.size : expectedSize,
+      };
+    } catch (err) {
+      releaseOffscreenAssembly(id);
+      throw err;
+    } finally {
+      keepAliveGuard.release();
+    }
+  }
+
+  private async startChromeBlobSave(params: {
+    id: string;
+    blobUrl: string;
+    finalSavePath: string;
+    finalSafeFilename: string;
+    actualSize: number;
+  }): Promise<void> {
+    const { id, blobUrl, finalSavePath, finalSafeFilename, actualSize } = params;
+
+    this.ownBlobUrls.add(blobUrl);
+    this.pendingBlobSaves.set(blobUrl, {
+      id,
+      targetSavePath: finalSavePath,
+      safeFilename: finalSafeFilename,
+      fileSize: actualSize,
+    });
+
+    try {
+      const downloadId = await new Promise<number>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error('Timed out initiating browser disk save'));
+        }, 30_000);
+
+        chrome.downloads.download(
+          { url: blobUrl, saveAs: false, conflictAction: 'uniquify' },
+          (dlId) => {
+            if (settled) {
+              if (dlId) {
+                try { chrome.downloads.cancel(dlId); } catch {}
+              }
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (chrome.runtime?.lastError || !dlId) {
+              reject(new Error(chrome.runtime?.lastError?.message || 'chrome.downloads.download returned no ID'));
+            } else {
+              resolve(dlId);
+            }
+          }
+        );
+      });
+
+      const cached = this.downloadCache.get(id);
+      const curStatus = cached?.status || (cached as any)?.state;
+      const alreadySettled =
+        !this.pendingBlobSaves.has(blobUrl) ||
+        curStatus === DOWNLOAD_STATE.COMPLETED ||
+        curStatus === DOWNLOAD_STATE.CANCELLED ||
+        curStatus === DOWNLOAD_STATE.ERROR ||
+        curStatus === DOWNLOAD_STATE.PAUSED;
+
+      if (alreadySettled) {
+        return;
+      }
+
+      this.extensionToChromeMap.set(id, downloadId);
+      if (cached) {
+        cached.chromeDownloadId = downloadId;
+        await upsertDownload(cached);
+      }
+      if (!this.pendingChromeDownloads.has(downloadId)) {
+        keepAliveGuard.retain();
+        this.pendingChromeDownloads.set(downloadId, {
+          id,
+          blobUrl,
+          safeFilename: finalSafeFilename,
+          fileSize: actualSize,
+          targetSavePath: finalSavePath,
+        });
+      }
+      if (!this.pendingSaveMeta.has(downloadId)) {
+        const now = Date.now();
+        this.pendingSaveMeta.set(downloadId, {
+          startedAt: now,
+          lastBytes: 0,
+          lastActivityAt: now,
+        });
+      }
+      this.startPendingSavePolling();
+      setTimeout(() => {
+        void this.reconcilePendingChromeDownload(downloadId);
+      }, 0);
+    } catch (dlErr) {
+      this.pendingBlobSaves.delete(blobUrl);
+      this.ownBlobUrls.delete(blobUrl);
+      revokeBlobUrl(blobUrl);
+      throw dlErr;
     }
   }
 
@@ -926,10 +1172,12 @@ export class DownloadCoordinator {
     suggest: (suggestion?: { filename: string; conflictAction?: 'uniquify' | 'overwrite' | 'prompt' }) => void
   ): boolean {
     let targetPath = '';
+    let fallbackName = '';
 
     const pendingBlob = this.pendingBlobSaves.get(item.url);
     if (pendingBlob?.targetSavePath) {
       targetPath = pendingBlob.targetSavePath;
+      fallbackName = pendingBlob.safeFilename;
     } else {
       let pending = this.pendingChromeDownloads.get(item.id);
       if (!pending && item.url) {
@@ -937,6 +1185,7 @@ export class DownloadCoordinator {
       }
       if (pending?.targetSavePath) {
         targetPath = pending.targetSavePath;
+        fallbackName = pending.safeFilename;
       }
     }
 
@@ -945,11 +1194,25 @@ export class DownloadCoordinator {
     }
 
     if (targetPath) {
-      suggest({
-        filename: targetPath,
-        conflictAction: 'uniquify',
-      });
-      return true;
+      try {
+        suggest({
+          filename: targetPath,
+          conflictAction: 'uniquify',
+        });
+        return true;
+      } catch {
+        try {
+          if (fallbackName) {
+            suggest({
+              filename: sanitizeFilename(fallbackName),
+              conflictAction: 'uniquify',
+            });
+            return true;
+          }
+        } catch {
+          // Fall through to default suggestion
+        }
+      }
     }
 
     suggest();
@@ -958,6 +1221,37 @@ export class DownloadCoordinator {
 
   public isStreamDownload(id: string): boolean {
     return this.extensionToChromeMap.has(id);
+  }
+
+  public isActiveNativeStreamDownload(id: string): boolean {
+    const chromeId = this.extensionToChromeMap.get(id);
+    return chromeId !== undefined && this.nativeStreamDownloads.has(chromeId);
+  }
+
+  public async pauseMergingDownload(id: string): Promise<boolean> {
+    const dl = this.downloadCache.get(id) || await getDownload(id);
+    const st = dl?.status || (dl as any)?.state;
+    if (!dl || (st !== DOWNLOAD_STATE.MERGING && st !== DOWNLOAD_STATE.VERIFYING)) {
+      return false;
+    }
+    this.cleanupPending(id);
+    this.queue.markDone(id);
+    const msg = 'Save paused. Downloaded chunks are preserved — click "Save to Disk" or Resume to save.';
+    await this.updateState(id, DOWNLOAD_STATE.PAUSED as DownloadState, {
+      error: null,
+      errorMessage: msg,
+      percent: 100,
+      progress: 100,
+      isReadyToSave: true,
+      preservedAt: Date.now(),
+    } as any);
+    broadcastMessage({
+      type: MSG.DOWNLOAD_PAUSED,
+      id,
+      isReadyToSave: true,
+      errorMessage: msg,
+    });
+    return true;
   }
 
   public async pauseStreamDownload(id: string): Promise<boolean> {
@@ -1094,6 +1388,57 @@ export class DownloadCoordinator {
     }
   }
 
+  private async findMatchingChromeSaveItem(dl: DownloadItem): Promise<chrome.downloads.DownloadItem | null> {
+    if (typeof chrome === 'undefined' || !chrome.downloads?.search) {
+      return null;
+    }
+
+    const expectedSize = dl.filesize || dl.receivedBytes || 0;
+    const isCompatibleSize = (item: chrome.downloads.DownloadItem): boolean => {
+      if (!expectedSize) return true;
+      const itemSize = item.fileSize || item.totalBytes || item.bytesReceived || 0;
+      return !itemSize || itemSize === expectedSize;
+    };
+
+    if (dl.chromeDownloadId) {
+      try {
+        const directResults = await chrome.downloads.search({ id: dl.chromeDownloadId });
+        if (directResults && directResults[0] && isCompatibleSize(directResults[0])) {
+          return directResults[0];
+        }
+      } catch {
+        // Ignore search errors during restore
+      }
+    }
+
+    const targetBase = sanitizeFilename(getFilename(dl.savePath || dl.filename || '') || dl.filename || '').toLowerCase();
+    if (!targetBase) return null;
+
+    const minStartTime = (dl.startedAt || dl.createdAt || 0) - 60_000;
+    try {
+      const recent = await chrome.downloads.search({ limit: 40, orderBy: ['-startTime'] });
+      if (!recent || recent.length === 0) return null;
+
+      const extOriginPrefix = chrome.runtime?.id ? `blob:chrome-extension://${chrome.runtime.id}/` : 'blob:';
+      return (
+        recent.find((item) => {
+          if (!item.url?.startsWith(extOriginPrefix)) return false;
+          if (item.state !== 'complete' && item.state !== 'in_progress') return false;
+          if (!isCompatibleSize(item)) return false;
+          if (minStartTime > 0 && item.startTime) {
+            const ts = new Date(item.startTime).getTime();
+            if (Number.isFinite(ts) && ts < minStartTime) return false;
+          }
+          const itemBase = sanitizeFilename(getFilename(item.filename || '') || '').toLowerCase();
+          if (!itemBase) return false;
+          return itemBase === targetBase || itemBase.replace(/\s+\(\d+\)(\.[^.]+)$/, '$1') === targetBase;
+        }) || null
+      );
+    } catch {
+      return null;
+    }
+  }
+
   public async restoreInProgressDownloads(): Promise<void> {
     const all = await loadDownloads();
     for (const dl of Object.values(all)) {
@@ -1140,15 +1485,111 @@ export class DownloadCoordinator {
           this.queue.enqueue(dl.id);
         }
       } else if (st === 'merging' || st === 'verifying') {
-        await this.updateState(dl.id, DOWNLOAD_STATE.ERROR as DownloadState, {
-          error: 'Interrupted during merge — click Retry to re-download.',
-          errorMessage: 'Interrupted during merge — click Retry to re-download.',
-        });
-        broadcastMessage({
-          type: MSG.DOWNLOAD_ERROR,
-          id: dl.id,
-          error: 'Interrupted during merge — click Retry to re-download.',
-        });
+        const matchedChromeItem = await this.findMatchingChromeSaveItem(dl);
+
+        if (matchedChromeItem?.state === 'complete') {
+          const finalSize = matchedChromeItem.fileSize || matchedChromeItem.totalBytes || dl.filesize || dl.receivedBytes || 0;
+          const finalPath = matchedChromeItem.filename || dl.savePath || dl.filename;
+          const finalName = matchedChromeItem.filename ? (getFilename(matchedChromeItem.filename) || dl.filename) : dl.filename;
+          const completedAt = Date.now();
+          await clearChunks(dl.id);
+          const updatedDl = await this.updateState(dl.id, DOWNLOAD_STATE.COMPLETED as DownloadState, {
+            chromeDownloadId: matchedChromeItem.id,
+            completedAt,
+            percent: 100,
+            progress: 100,
+            speed: 0,
+            eta: 0,
+            filename: finalName,
+            savePath: finalPath,
+            total: finalSize,
+            filesize: finalSize,
+            received: finalSize,
+            receivedBytes: finalSize,
+            isReadyToSave: false,
+            error: null,
+            errorMessage: null,
+          });
+          await recordCompletion(finalSize, completedAt - (dl.startedAt || completedAt));
+          broadcastMessage({
+            type: MSG.DOWNLOAD_COMPLETED,
+            id: dl.id,
+            filename: finalName,
+            total: finalSize,
+            download: updatedDl,
+          });
+          continue;
+        }
+
+        if (matchedChromeItem?.state === 'in_progress') {
+          keepAliveGuard.retain();
+          this.extensionToChromeMap.set(dl.id, matchedChromeItem.id);
+          if (dl.chromeDownloadId !== matchedChromeItem.id) {
+            dl.chromeDownloadId = matchedChromeItem.id;
+            await upsertDownload(dl);
+          }
+          if (!this.pendingChromeDownloads.has(matchedChromeItem.id)) {
+            this.pendingChromeDownloads.set(matchedChromeItem.id, {
+              id: dl.id,
+              blobUrl: matchedChromeItem.url || '',
+              safeFilename: dl.filename,
+              fileSize: dl.filesize || dl.receivedBytes || matchedChromeItem.totalBytes || 0,
+              targetSavePath: dl.savePath || dl.filename,
+            });
+          }
+          if (!this.pendingSaveMeta.has(matchedChromeItem.id)) {
+            const now = Date.now();
+            this.pendingSaveMeta.set(matchedChromeItem.id, {
+              startedAt: now,
+              lastBytes: matchedChromeItem.bytesReceived || 0,
+              lastActivityAt: now,
+            });
+          }
+          this.startPendingSavePolling();
+          setTimeout(() => {
+            void this.reconcilePendingChromeDownload(matchedChromeItem.id);
+          }, 0);
+          continue;
+        }
+
+        let chunkCount = 0;
+        try {
+          if (typeof storageModule.getChunkCount === 'function') {
+            chunkCount = await storageModule.getChunkCount(dl.id);
+          }
+        } catch {
+          chunkCount = 0;
+        }
+
+        if (chunkCount > 0 || (dl.filesize && dl.receivedBytes && dl.receivedBytes >= dl.filesize)) {
+          const msg = 'Save was interrupted, but all downloaded chunks are preserved. Click "Save to Disk" to save.';
+          await this.updateState(dl.id, DOWNLOAD_STATE.PAUSED as DownloadState, {
+            speed: 0,
+            eta: null,
+            percent: 100,
+            progress: 100,
+            isReadyToSave: true,
+            preservedAt: (dl as any).preservedAt || Date.now(),
+            error: null,
+            errorMessage: msg,
+          } as any);
+          broadcastMessage({
+            type: MSG.DOWNLOAD_PAUSED,
+            id: dl.id,
+            isReadyToSave: true,
+            errorMessage: msg,
+          });
+        } else {
+          await this.updateState(dl.id, DOWNLOAD_STATE.ERROR as DownloadState, {
+            error: 'Interrupted during merge — click Retry to re-download.',
+            errorMessage: 'Interrupted during merge — click Retry to re-download.',
+          });
+          broadcastMessage({
+            type: MSG.DOWNLOAD_ERROR,
+            id: dl.id,
+            error: 'Interrupted during merge — click Retry to re-download.',
+          });
+        }
       }
     }
   }
@@ -1222,6 +1663,230 @@ export class DownloadCoordinator {
         // ignore
       }
     }
+  }
+
+  public startPendingSavePolling(): void {
+    if (this.pendingSavePollTimer) return;
+    this.pendingSavePollTimer = setInterval(() => {
+      void this.pollPendingSaves();
+    }, 2_000);
+  }
+
+  public stopPendingSavePolling(): void {
+    if (this.pendingSavePollTimer) {
+      clearInterval(this.pendingSavePollTimer);
+      this.pendingSavePollTimer = null;
+    }
+  }
+
+  private stopPendingSavePollingIfIdle(): void {
+    if (this.pendingChromeDownloads.size === 0) {
+      this.stopPendingSavePolling();
+    }
+  }
+
+  private async pollPendingSaves(): Promise<void> {
+    if (this.pendingChromeDownloads.size === 0) {
+      this.stopPendingSavePolling();
+      return;
+    }
+    for (const chromeId of Array.from(this.pendingChromeDownloads.keys())) {
+      await this.reconcilePendingChromeDownload(chromeId);
+    }
+  }
+
+  public async reconcilePendingChromeDownload(chromeId: number): Promise<void> {
+    const pending = this.pendingChromeDownloads.get(chromeId);
+    if (!pending) return;
+    if (typeof chrome === 'undefined' || !chrome.downloads?.search) return;
+
+    try {
+      const results = await chrome.downloads.search({ id: chromeId });
+      if (!this.pendingChromeDownloads.has(chromeId)) return;
+
+      const meta = this.pendingSaveMeta.get(chromeId);
+      if (!results || results.length === 0) {
+        if (meta && Date.now() - meta.startedAt > 10_000) {
+          await this.fallbackPendingSaveToReadyToSave(
+            chromeId,
+            pending,
+            'Browser save could not be tracked. Download is intact for 48 hours — click "Save to Disk" to save directly.'
+          );
+        }
+        return;
+      }
+
+      const item = results[0];
+      if (item.state === 'complete') {
+        await this.handleChromeDownloadChange({
+          id: chromeId,
+          state: { current: 'complete', previous: 'in_progress' },
+        } as any);
+      } else if (item.state === 'interrupted') {
+        if (!meta?.retryingTransient) {
+          await this.handleChromeDownloadChange({
+            id: chromeId,
+            state: { current: 'interrupted', previous: 'in_progress' },
+            error: item.error ? { current: item.error } : undefined,
+          } as any);
+        }
+      } else if (item.state === 'in_progress' && meta) {
+        const now = Date.now();
+        const bytes = item.bytesReceived || 0;
+        const expectedBytes = pending.fileSize || item.totalBytes || 0;
+        const allBytesWritten = expectedBytes > 0 && bytes >= expectedBytes;
+        const hasUnsafeDanger = Boolean(item.danger && item.danger !== 'safe' && item.danger !== 'accepted');
+
+        if (hasUnsafeDanger && now - meta.lastActivityAt > 10_000) {
+          try {
+            const p = chrome.downloads.cancel(chromeId);
+            if (p && typeof (p as any).catch === 'function') (p as any).catch(() => {});
+          } catch {}
+          await this.fallbackPendingSaveToReadyToSave(
+            chromeId,
+            pending,
+            'Chrome security check paused saving this file. Download is intact for 48 hours — click "Save to Disk" to save directly.'
+          );
+          return;
+        }
+
+        if (bytes > meta.lastBytes) {
+          meta.lastBytes = bytes;
+          meta.lastActivityAt = now;
+        } else {
+          const stallTimeoutMs =
+            !item.paused && allBytesWritten
+              ? DownloadCoordinator.PENDING_SAVE_STALL_TIMEOUT_MS * 3
+              : DownloadCoordinator.PENDING_SAVE_STALL_TIMEOUT_MS;
+          if (
+            (item.paused && now - meta.lastActivityAt > 25_000) ||
+            (now - meta.lastActivityAt > stallTimeoutMs)
+          ) {
+            try {
+              const p = chrome.downloads.cancel(chromeId);
+              if (p && typeof (p as any).catch === 'function') (p as any).catch(() => {});
+            } catch {}
+            await this.fallbackPendingSaveToReadyToSave(
+              chromeId,
+              pending,
+              'Browser disk write stalled or paused. Download is intact for 48 hours — click "Save to Disk" to save directly.'
+            );
+          }
+        }
+      }
+    } catch {
+      // Ignore transient search errors
+    }
+  }
+
+  private clearPendingChromeTracking(chromeId: number, pending: PendingChromeDownload, clearChromeMapping: boolean): void {
+    if (this.pendingChromeDownloads.has(chromeId)) {
+      keepAliveGuard.release();
+    }
+    this.pendingChromeDownloads.delete(chromeId);
+    this.pendingSaveMeta.delete(chromeId);
+    this.pendingBlobSaves.delete(pending.blobUrl);
+    this.ownBlobUrls.delete(pending.blobUrl);
+    revokeBlobUrl(pending.blobUrl);
+    releaseOffscreenAssembly(pending.id);
+    this.autoRetryBudget.delete(`save_transient_retry_${pending.id}`);
+    this.autoRetryBudget.delete(`save_transient_retry_${chromeId}`);
+    this.autoRetryBudget.delete(`save_retry_${pending.id}`);
+    if (clearChromeMapping && this.extensionToChromeMap.get(pending.id) === chromeId) {
+      this.extensionToChromeMap.delete(pending.id);
+    }
+    this.stopPendingSavePollingIfIdle();
+  }
+
+  private async fallbackPendingSaveToReadyToSave(
+    chromeId: number,
+    pending: PendingChromeDownload,
+    msg: string
+  ): Promise<void> {
+    this.clearPendingChromeTracking(chromeId, pending, true);
+
+    await this.updateState(pending.id, DOWNLOAD_STATE.PAUSED as DownloadState, {
+      error: null,
+      errorMessage: msg,
+      percent: 100,
+      progress: 100,
+      isReadyToSave: true,
+      preservedAt: Date.now(),
+    } as any);
+
+    broadcastMessage({
+      type: MSG.DOWNLOAD_PAUSED,
+      id: pending.id,
+      isReadyToSave: true,
+      error: msg,
+    });
+
+    showNotification(
+      'Save to Disk Ready',
+      `${pending.safeFilename}: Click "Save to Disk" in the extension to save.`
+    );
+
+    this.queue.markDone(pending.id);
+    await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
+  }
+
+  private async reconcileOrFallbackAfterResumeFailure(chromeId: number): Promise<void> {
+    const pending = this.pendingChromeDownloads.get(chromeId);
+    if (!pending) return;
+
+    if (typeof chrome !== 'undefined' && chrome.downloads?.search) {
+      try {
+        const results = await chrome.downloads.search({ id: chromeId });
+        if (results && results[0] && results[0].state === 'complete') {
+          await this.handleChromeDownloadChange({
+            id: chromeId,
+            state: { current: 'complete', previous: 'in_progress' },
+          } as any);
+          return;
+        }
+      } catch {
+        // Fall through to fresh download retry / fallback
+      }
+    }
+
+    // For blob: URLs, chrome.downloads.resume() often fails with "Download cannot be resumed".
+    // Re-attempt saving using the still-live assembled blobUrl with conflictAction: 'uniquify'
+    // before falling back to manual Save to Disk.
+    const retryKey = `save_transient_retry_${pending.id}`;
+    const retriesUsed = this.autoRetryBudget.get(retryKey) ?? 0;
+    const MAX_TRANSIENT_RETRIES = 3;
+
+    if (retriesUsed <= MAX_TRANSIENT_RETRIES && typeof chrome !== 'undefined' && typeof chrome.downloads?.download === 'function') {
+      if (this.pendingChromeDownloads.has(chromeId)) {
+        keepAliveGuard.release();
+      }
+      this.pendingChromeDownloads.delete(chromeId);
+      this.pendingSaveMeta.delete(chromeId);
+      try {
+        chrome.downloads.erase?.({ id: chromeId }, () => {
+          if (chrome.runtime?.lastError) { /* ignore */ }
+        });
+      } catch {}
+
+      try {
+        await this.startChromeBlobSave({
+          id: pending.id,
+          blobUrl: pending.blobUrl,
+          finalSavePath: pending.targetSavePath || pending.safeFilename,
+          finalSafeFilename: pending.safeFilename,
+          actualSize: pending.fileSize,
+        });
+        return;
+      } catch {
+        // Fall through to Ready to Save fallback
+      }
+    }
+
+    await this.fallbackPendingSaveToReadyToSave(
+      chromeId,
+      pending,
+      'Browser could not auto-resume saving. Download is intact for 48 hours — click "Save to Disk" to save directly.'
+    );
   }
 
   public async handleChromeDownloadChange(delta: chrome.downloads.DownloadDelta): Promise<void> {
@@ -1360,206 +2025,190 @@ export class DownloadCoordinator {
 
     const pending = this.pendingChromeDownloads.get(delta.id);
     if (!pending) return;
+    if (this.handlingChromeChanges.has(delta.id)) return;
 
     if (delta.state) {
       if (delta.state.current === 'complete') {
-        const completedAt = Date.now();
-        const dlRecord: any = await getDownload(pending.id);
-        let resolvedSize = pending.fileSize || dlRecord?.filesize || dlRecord?.total || dlRecord?.receivedBytes || dlRecord?.received || 0;
-        let actualFinalPath = pending.targetSavePath || pending.safeFilename;
-        let actualFilename = pending.safeFilename;
-        let diskFileSize = 0;
+        this.handlingChromeChanges.add(delta.id);
+        try {
+          const completedAt = Date.now();
+          const dlRecord: any = await getDownload(pending.id);
+          let resolvedSize = pending.fileSize || dlRecord?.filesize || dlRecord?.total || dlRecord?.receivedBytes || dlRecord?.received || 0;
+          let actualFinalPath = pending.targetSavePath || pending.safeFilename;
+          let actualFilename = pending.safeFilename;
+          let diskFileSize = 0;
 
-        if (typeof chrome !== 'undefined' && chrome.downloads?.search) {
-          try {
-            const results = await chrome.downloads.search({ id: delta.id });
-            if (results && results[0]) {
-              diskFileSize = results[0].fileSize || results[0].totalBytes || results[0].bytesReceived || 0;
-              if (diskFileSize > 0) {
-                resolvedSize = diskFileSize;
+          if (typeof chrome !== 'undefined' && chrome.downloads?.search) {
+            try {
+              const results = await chrome.downloads.search({ id: delta.id });
+              if (results && results[0]) {
+                const rawFileSize = results[0].fileSize && results[0].fileSize > 0 ? results[0].fileSize : 0;
+                const rawTotalBytes = results[0].totalBytes && results[0].totalBytes > 0 ? results[0].totalBytes : 0;
+                const rawReceived = results[0].bytesReceived && results[0].bytesReceived > 0 ? results[0].bytesReceived : 0;
+                diskFileSize = rawFileSize || rawTotalBytes || rawReceived;
+                if (diskFileSize > 0) {
+                  resolvedSize = diskFileSize;
+                }
+                if (results[0].filename) {
+                  actualFinalPath = results[0].filename;
+                  actualFilename = getFilename(results[0].filename) || pending.safeFilename;
+                }
               }
-              if (results[0].filename) {
-                actualFinalPath = results[0].filename;
-                actualFilename = getFilename(results[0].filename) || pending.safeFilename;
-              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
           }
-        }
 
-        // Post-write size verification: if Chrome reported a disk size that mismatches our expected
-        // assembled Blob size, preserve IndexedDB chunks and offer direct File System Access save.
-        if (pending.fileSize > 0 && diskFileSize > 0 && diskFileSize !== pending.fileSize) {
-          console.error(`[ADL] Post-write size mismatch for ${pending.safeFilename}: expected ${pending.fileSize} bytes, wrote ${diskFileSize} bytes. Preserving chunks.`);
-          if (this.pendingChromeDownloads.has(delta.id)) {
-            keepAliveGuard.release();
+          // Post-write size verification: if Chrome reported a disk size that mismatches our expected
+          // assembled Blob size, preserve IndexedDB chunks and offer direct File System Access save.
+          if (pending.fileSize > 0 && diskFileSize > 0 && diskFileSize !== pending.fileSize) {
+            console.error(`[ADL] Post-write size mismatch for ${pending.safeFilename}: expected ${pending.fileSize} bytes, wrote ${diskFileSize} bytes. Preserving chunks.`);
+            this.clearPendingChromeTracking(delta.id, pending, true);
+            await this.updateState(pending.id, DOWNLOAD_STATE.PAUSED as DownloadState, {
+              error: null,
+              errorMessage: `Disk write size mismatch (${diskFileSize}/${pending.fileSize} bytes). Chunks preserved — click "Save to Disk" to save safely.`,
+              percent: 100,
+              progress: 100,
+              isReadyToSave: true,
+              preservedAt: Date.now(),
+            } as any);
+            broadcastMessage({
+              type: MSG.DOWNLOAD_PAUSED,
+              id: pending.id,
+              isReadyToSave: true,
+              error: `Disk write size mismatch. Click "Save to Disk" to save safely.`,
+            });
+            this.queue.markDone(pending.id);
+            await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
+            return;
           }
-          this.pendingChromeDownloads.delete(delta.id);
-          this.pendingBlobSaves.delete(pending.blobUrl);
-          this.ownBlobUrls.delete(pending.blobUrl);
-          revokeBlobUrl(pending.blobUrl);
-          releaseOffscreenAssembly(pending.id);
-          await this.updateState(pending.id, DOWNLOAD_STATE.PAUSED as DownloadState, {
-            error: null,
-            errorMessage: `Disk write size mismatch (${diskFileSize}/${pending.fileSize} bytes). Chunks preserved — click "Save to Disk" to save safely.`,
+
+          this.clearPendingChromeTracking(delta.id, pending, false);
+          await clearChunks(pending.id);
+
+          this.extensionToChromeMap.set(pending.id, delta.id);
+          this.queue.markDone(pending.id);
+          const updatedDl = await this.updateState(pending.id, DOWNLOAD_STATE.COMPLETED as DownloadState, {
+            chromeDownloadId: delta.id,
+            completedAt,
             percent: 100,
             progress: 100,
-            isReadyToSave: true,
-            preservedAt: Date.now(),
-          } as any);
-          broadcastMessage({
-            type: MSG.DOWNLOAD_PAUSED,
-            id: pending.id,
-            isReadyToSave: true,
-            error: `Disk write size mismatch. Click "Save to Disk" to save safely.`,
+            speed: 0,
+            eta: 0,
+            filename: actualFilename,
+            savePath: actualFinalPath,
+            total: resolvedSize,
+            filesize: resolvedSize,
+            received: resolvedSize,
+            receivedBytes: resolvedSize,
+            isReadyToSave: false,
+            error: null,
+            errorMessage: null,
           });
-          this.queue.markDone(pending.id);
+
+          await recordCompletion(resolvedSize, completedAt - (dlRecord?.startedAt || completedAt));
+          broadcastMessage({
+            type: MSG.DOWNLOAD_COMPLETED,
+            id: pending.id,
+            filename: actualFilename,
+            total: resolvedSize,
+            filesize: resolvedSize,
+            received: resolvedSize,
+            receivedBytes: resolvedSize,
+            download: updatedDl,
+          });
+
+          if (this.settings.showNotifications) {
+            showNotification('Download Complete', actualFilename);
+          }
+
+          await this.pruneHistory();
+
           await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
-          return;
+        } finally {
+          this.handlingChromeChanges.delete(delta.id);
         }
-
-        if (this.pendingChromeDownloads.has(delta.id)) {
-          keepAliveGuard.release();
-        }
-        this.pendingChromeDownloads.delete(delta.id);
-        this.pendingBlobSaves.delete(pending.blobUrl);
-        revokeBlobUrl(pending.blobUrl);
-        releaseOffscreenAssembly(pending.id);
-        await clearChunks(pending.id);
-
-        this.extensionToChromeMap.set(pending.id, delta.id);
-        this.queue.markDone(pending.id);
-        const updatedDl = await this.updateState(pending.id, DOWNLOAD_STATE.COMPLETED as DownloadState, {
-          chromeDownloadId: delta.id,
-          completedAt,
-          percent: 100,
-          progress: 100,
-          speed: 0,
-          eta: 0,
-          filename: actualFilename,
-          savePath: actualFinalPath,
-          total: resolvedSize,
-          filesize: resolvedSize,
-          received: resolvedSize,
-          receivedBytes: resolvedSize,
-          isReadyToSave: false,
-          error: null,
-          errorMessage: null,
-        });
-
-        await recordCompletion(resolvedSize, completedAt - (dlRecord?.startedAt || completedAt));
-        broadcastMessage({
-          type: MSG.DOWNLOAD_COMPLETED,
-          id: pending.id,
-          filename: actualFilename,
-          total: resolvedSize,
-          filesize: resolvedSize,
-          received: resolvedSize,
-          receivedBytes: resolvedSize,
-          download: updatedDl,
-        });
-
-        if (this.settings.showNotifications) {
-          showNotification('Download Complete', actualFilename);
-        }
-
-        await this.pruneHistory();
-
-        await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
 
       } else if (delta.state.current === 'interrupted') {
-        const isUserCancel = delta.error?.current === 'USER_CANCELED';
-        const errorCode = delta.error?.current || 'unknown';
-        console.warn('[ADL Save Interrupted]:', errorCode, 'Chrome Download ID:', delta.id);
+        this.handlingChromeChanges.add(delta.id);
+        try {
+          const isUserCancel = delta.error?.current === 'USER_CANCELED';
+          const errorCode = delta.error?.current || 'unknown';
+          console.warn('[ADL Save Interrupted]:', errorCode, 'Chrome Download ID:', delta.id);
 
-        // FILE_TRANSIENT_ERROR ("System busy") on Windows occurs when Windows Defender / antivirus
-        // briefly locks the multi-GB .crdownload file right at completion while scanning it, preventing
-        // Chrome from renaming it immediately.
-        // Auto-resume after a short delay so Chrome can complete the atomic rename once scanning finishes!
-        const isTransientError = errorCode === 'FILE_TRANSIENT_ERROR';
-        const saveRetryBudgetKey = `save_transient_retry_${delta.id}`;
-        const saveRetries = this.autoRetryBudget.get(saveRetryBudgetKey) ?? 0;
-        const MAX_TRANSIENT_RETRIES = 4;
-        const TRANSIENT_DELAYS = [1_500, 3_000, 5_000, 8_000];
+          // FILE_TRANSIENT_ERROR ("System busy") on Windows occurs when Windows Defender / antivirus
+          // briefly locks the multi-GB .crdownload file right at completion while scanning it, preventing
+          // Chrome from renaming it immediately.
+          // Auto-resume after a short delay so Chrome can complete the atomic rename once scanning finishes!
+          const isTransientError = errorCode === 'FILE_TRANSIENT_ERROR';
+          const saveRetryBudgetKey = `save_transient_retry_${pending.id}`;
+          const saveRetries = this.autoRetryBudget.get(saveRetryBudgetKey) ?? 0;
+          const MAX_TRANSIENT_RETRIES = 3;
+          const TRANSIENT_DELAYS = [1_500, 3_000, 5_000];
 
-        if (!isUserCancel && isTransientError && saveRetries < MAX_TRANSIENT_RETRIES) {
-          this.autoRetryBudget.set(saveRetryBudgetKey, saveRetries + 1);
-          const delay = TRANSIENT_DELAYS[saveRetries];
-          console.warn(`[ADL] FILE_TRANSIENT_ERROR ("System busy") — auto-resuming Chrome download ${delta.id} in ${delay / 1000}s (attempt ${saveRetries + 1}/${MAX_TRANSIENT_RETRIES}) for: ${pending.safeFilename}`);
+          if (!isUserCancel && isTransientError && saveRetries < MAX_TRANSIENT_RETRIES) {
+            this.autoRetryBudget.set(saveRetryBudgetKey, saveRetries + 1);
+            const meta = this.pendingSaveMeta.get(delta.id);
+            if (meta) {
+              meta.retryingTransient = true;
+              meta.lastActivityAt = Date.now();
+            }
+            const delay = TRANSIENT_DELAYS[saveRetries];
+            console.warn(`[ADL] FILE_TRANSIENT_ERROR ("System busy") — retrying auto-save for Chrome download ${delta.id} in ${delay / 1000}s (attempt ${saveRetries + 1}/${MAX_TRANSIENT_RETRIES}): ${pending.safeFilename}`);
 
-          setTimeout(() => {
-            chrome.downloads.resume(delta.id, () => {
-              if (chrome.runtime.lastError) {
-                console.warn('[ADL] chrome.downloads.resume notification:', chrome.runtime.lastError.message);
+            setTimeout(() => {
+              if (!this.pendingChromeDownloads.has(delta.id)) return;
+              const currentMeta = this.pendingSaveMeta.get(delta.id);
+              if (currentMeta) {
+                currentMeta.retryingTransient = false;
+                currentMeta.lastActivityAt = Date.now();
               }
+              try {
+                chrome.downloads.resume(delta.id, () => {
+                  if (chrome.runtime?.lastError) {
+                    console.warn('[ADL] chrome.downloads.resume notification:', chrome.runtime.lastError.message);
+                    void this.reconcileOrFallbackAfterResumeFailure(delta.id);
+                  }
+                });
+              } catch {
+                void this.reconcileOrFallbackAfterResumeFailure(delta.id);
+              }
+            }, delay);
+            return;
+          }
+
+          if (isUserCancel && !this.settings.preserveChunksOnCancel) {
+            // User explicitly disabled preserving chunks on cancel: discard chunks immediately
+            this.clearPendingChromeTracking(delta.id, pending, true);
+            await clearChunks(pending.id);
+            await this.updateState(pending.id, DOWNLOAD_STATE.CANCELLED as DownloadState, {
+              error: 'Save cancelled by user. Chunks discarded.',
+              errorMessage: 'Save cancelled by user. Chunks discarded.',
+              isReadyToSave: false,
+              preservedAt: null,
+            } as any);
+
+            broadcastMessage({
+              type: MSG.DOWNLOAD_CANCELLED,
+              id: pending.id,
             });
-          }, delay);
-          return;
+
+            this.queue.markDone(pending.id);
+            await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
+            return;
+          }
+
+          // All chunks are 100% intact in IndexedDB.
+          // If Chrome's in-memory blob save failed (e.g. FILE_TRANSIENT_ERROR / 2GB cap / lock),
+          // switch directly to the native File System Access API streaming saver!
+          const msg = isUserCancel
+            ? 'Save was cancelled. Download is intact for 48 hours — click "Save to Disk" to save.'
+            : 'Browser could not write file directly. Download is intact for 48 hours — click "Save to Disk" to save directly.';
+
+          await this.fallbackPendingSaveToReadyToSave(delta.id, pending, msg);
+        } finally {
+          this.handlingChromeChanges.delete(delta.id);
         }
-
-        this.autoRetryBudget.delete(saveRetryBudgetKey);
-
-        if (this.pendingChromeDownloads.has(delta.id)) {
-          keepAliveGuard.release();
-        }
-        this.pendingChromeDownloads.delete(delta.id);
-        this.pendingBlobSaves.delete(pending.blobUrl);
-        this.ownBlobUrls.delete(pending.blobUrl);
-        revokeBlobUrl(pending.blobUrl);
-        releaseOffscreenAssembly(pending.id);
-        this.autoRetryBudget.delete(`save_retry_${pending.id}`);
-
-        if (isUserCancel && !this.settings.preserveChunksOnCancel) {
-          // User explicitly disabled preserving chunks on cancel: discard chunks immediately
-          await clearChunks(pending.id);
-          await this.updateState(pending.id, DOWNLOAD_STATE.CANCELLED as DownloadState, {
-            error: 'Save cancelled by user. Chunks discarded.',
-            errorMessage: 'Save cancelled by user. Chunks discarded.',
-            isReadyToSave: false,
-            preservedAt: null,
-          } as any);
-
-          broadcastMessage({
-            type: MSG.DOWNLOAD_CANCELLED,
-            id: pending.id,
-          });
-
-          this.queue.markDone(pending.id);
-          await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
-          return;
-        }
-
-        // All chunks are 100% intact in IndexedDB.
-        // If Chrome's in-memory blob save failed (e.g. FILE_TRANSIENT_ERROR / 2GB cap / lock),
-        // switch directly to the native File System Access API streaming saver!
-        const msg = isUserCancel
-          ? 'Save was cancelled. Download is intact for 48 hours — click "Save to Disk" to save.'
-          : 'Browser could not write file directly. Download is intact for 48 hours — click "Save to Disk" to save directly.';
-
-        await this.updateState(pending.id, DOWNLOAD_STATE.PAUSED as DownloadState, {
-          error: null,
-          errorMessage: msg,
-          percent: 100,
-          progress: 100,
-          isReadyToSave: true,
-          preservedAt: Date.now(),
-        } as any);
-
-        broadcastMessage({
-          type: MSG.DOWNLOAD_PAUSED,
-          id: pending.id,
-          isReadyToSave: true,
-          error: msg,
-        });
-
-        showNotification(
-          'Save to Disk Ready',
-          `${pending.safeFilename}: Click "Save to Disk" in the extension to save.`
-        );
-
-        this.queue.markDone(pending.id);
-        await closeOffscreenDocumentIfIdle(this.pendingChromeDownloads.size > 0);
       }
     }
   }
@@ -1629,6 +2278,12 @@ export class DownloadCoordinator {
       const saveInfo = this.pendingBlobSaves.get(item.url);
       if (saveInfo && !this.pendingChromeDownloads.has(item.id)) {
         keepAliveGuard.retain();
+        this.extensionToChromeMap.set(saveInfo.id, item.id);
+        const cached = this.downloadCache.get(saveInfo.id);
+        if (cached && cached.chromeDownloadId !== item.id) {
+          cached.chromeDownloadId = item.id;
+          await upsertDownload(cached);
+        }
         this.pendingChromeDownloads.set(item.id, {
           id: saveInfo.id,
           blobUrl: item.url,
@@ -1636,6 +2291,18 @@ export class DownloadCoordinator {
           fileSize: saveInfo.fileSize,
           targetSavePath: saveInfo.targetSavePath,
         });
+        const now = Date.now();
+        this.pendingSaveMeta.set(item.id, {
+          startedAt: now,
+          lastBytes: item.bytesReceived || 0,
+          lastActivityAt: now,
+        });
+        this.startPendingSavePolling();
+        if (item.state === 'complete' || item.state === 'interrupted') {
+          setTimeout(() => {
+            void this.reconcilePendingChromeDownload(item.id);
+          }, 0);
+        }
       }
       return;
     }
@@ -1902,10 +2569,19 @@ export class DownloadCoordinator {
   }
 
   public cleanupPending(downloadId: string): void {
+    for (const [chromeDlId, pending] of this.pendingChromeDownloads.entries()) {
+      if (pending.id === downloadId) {
+        this.pendingSaveMeta.delete(chromeDlId);
+        this.autoRetryBudget.delete(`save_transient_retry_${chromeDlId}`);
+        break;
+      }
+    }
     cleanupPendingChromeDownload(downloadId, this.pendingChromeDownloads);
+    this.stopPendingSavePollingIfIdle();
     for (const [blobUrl, saveInfo] of this.pendingBlobSaves.entries()) {
       if (saveInfo.id === downloadId) {
         this.pendingBlobSaves.delete(blobUrl);
+        this.ownBlobUrls.delete(blobUrl);
         revokeBlobUrl(blobUrl);
       }
     }

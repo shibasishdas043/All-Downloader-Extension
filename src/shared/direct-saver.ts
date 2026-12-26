@@ -5,7 +5,10 @@
 //  via the native File System Access API (FileSystemWritableFileStream).
 // ============================================================
 import { loadChunk, getChunkCount } from '../background/storage.js';
+import * as storageModule from '../background/storage.js';
 import { MSG } from './constants.js';
+import { formatBytes } from './utils.js';
+import { inspectBinaryIntegrity, TailRingCollector } from './archive-integrity.js';
 
 export interface SaveProgressCallback {
   (bytesWritten: number, totalBytes: number, percent: number): void;
@@ -34,7 +37,7 @@ export async function streamChunksToDisk(
   totalBytes: number,
   mimeType?: string,
   onProgress?: SaveProgressCallback
-): Promise<{ success: boolean; cancelled?: boolean; error?: string; bytesWritten?: number; finalFilename?: string }> {
+): Promise<{ success: boolean; cancelled?: boolean; error?: string; isFileLockError?: boolean; isCorrupted?: boolean; bytesWritten?: number; finalFilename?: string }> {
   if (!isFileSystemAccessSupported()) {
     return { success: false, error: 'File System Access API is not supported in this browser' };
   }
@@ -86,6 +89,7 @@ export async function streamChunksToDisk(
   } catch (err: any) {
     return {
       success: false,
+      isFileLockError: true,
       error: `Could not open file for writing: ${err?.message || err}. If the file already exists, it may be locked by Windows or another app. Please try choosing a new filename.`,
     };
   }
@@ -93,6 +97,36 @@ export async function streamChunksToDisk(
   let bytesWritten = 0;
   const SLICE_SIZE = 32 * 1024 * 1024; // 32 MB bounded slices for constant memory footprint
   let streamClosed = false;
+  let closeAttempted = false;
+  const headChunks: Uint8Array[] = [];
+  let headBytesCollected = 0;
+  const tailCollector = new TailRingCollector();
+  let expectedChunkGen: string | undefined;
+
+  const writeVerifiedBytes = async (u8: Uint8Array) => {
+    if (headBytesCollected < 64 && u8.byteLength > 0) {
+      const take = Math.min(64 - headBytesCollected, u8.byteLength);
+      headChunks.push(u8.slice(0, take));
+      headBytesCollected += take;
+    }
+    tailCollector.push(u8);
+    await writable.write(u8);
+    bytesWritten += u8.byteLength;
+    if (onProgress) {
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 100;
+      onProgress(bytesWritten, totalBytes, pct);
+    }
+  };
+
+  let loadChunkRecordFn: ((id: string, idx: number) => Promise<any>) | undefined;
+  try {
+    const candidate = (storageModule as any).loadChunkRecord;
+    if (typeof candidate === 'function') {
+      loadChunkRecordFn = candidate;
+    }
+  } catch {
+    loadChunkRecordFn = undefined;
+  }
 
   let finalFilename = fileHandle?.name || filename;
   try {
@@ -100,8 +134,35 @@ export async function streamChunksToDisk(
     for (let i = 0; i < chunkCount; i++) {
       let chunk: ArrayBuffer | Blob | null = null;
       try {
-        chunk = await loadChunk(downloadId, i);
+        if (loadChunkRecordFn) {
+          const rec = await loadChunkRecordFn(downloadId, i);
+          if (rec) {
+            if (rec.generation) {
+              if (!expectedChunkGen) {
+                expectedChunkGen = rec.generation;
+              } else if (rec.generation !== expectedChunkGen) {
+                const corruptErr = new Error(
+                  `Archive integrity check failed: segment ${i + 1} belongs to a different download generation. Click Retry to re-download cleanly.`
+                );
+                (corruptErr as any).isCorrupted = true;
+                throw corruptErr;
+              }
+            }
+            if (totalBytes > 0 && rec.totalSize && rec.totalSize !== totalBytes) {
+              const corruptErr = new Error(
+                `Archive integrity check failed: segment ${i + 1} expected size (${rec.totalSize} B) mismatches file size (${totalBytes} B).`
+              );
+              (corruptErr as any).isCorrupted = true;
+              throw corruptErr;
+            }
+            chunk = rec.buffer || (rec as any).blob || null;
+          }
+        }
+        if (!chunk) {
+          chunk = await loadChunk(downloadId, i);
+        }
       } catch (loadErr: any) {
+        if (loadErr?.isCorrupted) throw loadErr;
         throw new Error(`Failed to load chunk segment ${i + 1}/${chunkCount} from storage: ${loadErr?.message || loadErr}`);
       }
 
@@ -115,7 +176,7 @@ export async function streamChunksToDisk(
           let arrayBuf: ArrayBuffer;
           try {
             arrayBuf = await slice.arrayBuffer();
-          } catch (readErr: any) {
+          } catch {
             arrayBuf = await new Promise<ArrayBuffer>((resolve, reject) => {
               const reader = new FileReader();
               reader.onload = () => resolve(reader.result as ArrayBuffer);
@@ -123,53 +184,26 @@ export async function streamChunksToDisk(
               reader.readAsArrayBuffer(slice);
             });
           }
-
-          const u8 = new Uint8Array(arrayBuf);
-          await writable.write(u8);
-          bytesWritten += u8.byteLength;
-
-          if (onProgress) {
-            const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 100;
-            onProgress(bytesWritten, totalBytes, pct);
-          }
+          await writeVerifiedBytes(new Uint8Array(arrayBuf));
         }
       } else if (chunk instanceof ArrayBuffer) {
         for (let offset = 0; offset < chunk.byteLength; offset += SLICE_SIZE) {
           const slice = chunk.slice(offset, Math.min(offset + SLICE_SIZE, chunk.byteLength));
-          const u8 = new Uint8Array(slice);
-          await writable.write(u8);
-          bytesWritten += u8.byteLength;
-
-          if (onProgress) {
-            const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 100;
-            onProgress(bytesWritten, totalBytes, pct);
-          }
+          await writeVerifiedBytes(new Uint8Array(slice));
         }
       } else if (ArrayBuffer.isView(chunk as unknown)) {
         const viewObj = chunk as unknown as ArrayBufferView;
         for (let offset = 0; offset < viewObj.byteLength; offset += SLICE_SIZE) {
           const len = Math.min(SLICE_SIZE, viewObj.byteLength - offset);
-          const u8 = new Uint8Array(viewObj.buffer, viewObj.byteOffset + offset, len);
-          await writable.write(u8);
-          bytesWritten += u8.byteLength;
-
-          if (onProgress) {
-            const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 0;
-            onProgress(bytesWritten, totalBytes, pct);
-          }
+          const cleanSlice = viewObj.buffer.slice(viewObj.byteOffset + offset, viewObj.byteOffset + offset + len);
+          await writeVerifiedBytes(new Uint8Array(cleanSlice));
         }
       } else {
         const buf = (chunk as any).buffer || chunk;
         const view = new Uint8Array(buf);
         for (let offset = 0; offset < view.byteLength; offset += SLICE_SIZE) {
-          const u8 = view.subarray(offset, Math.min(offset + SLICE_SIZE, view.byteLength));
-          await writable.write(u8);
-          bytesWritten += u8.byteLength;
-
-          if (onProgress) {
-            const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100)) : 0;
-            onProgress(bytesWritten, totalBytes, pct);
-          }
+          const u8 = view.slice(offset, Math.min(offset + SLICE_SIZE, view.byteLength));
+          await writeVerifiedBytes(u8);
         }
       }
     }
@@ -183,10 +217,27 @@ export async function streamChunksToDisk(
 
     finalFilename = fileHandle?.name || filename;
 
-    // Allow Windows I/O flush buffers to settle before triggering atomic swap
-    await new Promise((r) => setTimeout(r, 1000));
+    const headBytes = new Uint8Array(headBytesCollected);
+    let headPos = 0;
+    for (const part of headChunks) {
+      headBytes.set(part, headPos);
+      headPos += part.byteLength;
+    }
+    const structuralCheck = inspectBinaryIntegrity({
+      filename: finalFilename,
+      mimeType,
+      totalBytes: bytesWritten,
+      headBytes,
+      tailBytes: tailCollector.getTail(),
+    });
+    if (!structuralCheck.ok) {
+      const corruptErr = new Error(structuralCheck.reason || 'Downloaded file failed structural integrity verification.');
+      (corruptErr as any).isCorrupted = true;
+      throw corruptErr;
+    }
 
     try {
+      closeAttempted = true;
       await writable.close();
       streamClosed = true;
     } catch (closeErr: any) {
@@ -196,54 +247,81 @@ export async function streamChunksToDisk(
 
     let verifiedSize = bytesWritten;
     if (typeof fileHandle.getFile === 'function') {
-      try {
-        const diskFile = await fileHandle.getFile();
-        if (diskFile) {
-          if (diskFile.size === 0 && bytesWritten > 0) {
-            throw new Error(
-              `File verification failed: Target file "${finalFilename}" is 0 bytes on disk (expected ${bytesWritten} bytes). The destination file may be locked by Windows Explorer or antivirus.`
-            );
+      const verifyRetryDelays = [200, 400];
+      let lastVerifyReadErr: unknown = null;
+      let diskFile: File | null = null;
+
+      for (let attempt = 0; attempt <= verifyRetryDelays.length; attempt++) {
+        try {
+          lastVerifyReadErr = null;
+          diskFile = await fileHandle.getFile();
+          if (diskFile && diskFile.size === 0 && bytesWritten > 0 && attempt < verifyRetryDelays.length) {
+            await new Promise((r) => setTimeout(r, verifyRetryDelays[attempt]));
+            continue;
           }
-          if (bytesWritten > 0 && diskFile.size !== bytesWritten) {
-            throw new Error(
-              `File verification failed: Target file "${finalFilename}" is ${diskFile.size} bytes on disk (expected ${bytesWritten} bytes).`
-            );
-          }
-          if (diskFile.size > 0) {
-            verifiedSize = diskFile.size;
+          break;
+        } catch (readErr) {
+          lastVerifyReadErr = readErr;
+          if (attempt < verifyRetryDelays.length) {
+            await new Promise((r) => setTimeout(r, verifyRetryDelays[attempt]));
+            continue;
           }
         }
-      } catch (verifyErr) {
-        if (verifyErr instanceof Error && verifyErr.message.includes('File verification failed')) {
-          throw verifyErr;
+      }
+
+      if (diskFile) {
+        if (diskFile.size === 0 && bytesWritten > 0) {
+          throw new Error(
+            `File verification failed: Target file "${finalFilename}" is 0 bytes on disk (expected ${bytesWritten} bytes). The destination file may be locked by Windows Explorer or antivirus.`
+          );
         }
-        console.warn('[ADL DirectSaver] Non-fatal getFile() check:', verifyErr);
+        if (bytesWritten > 0 && diskFile.size !== bytesWritten) {
+          throw new Error(
+            `File verification failed: Target file "${finalFilename}" is ${diskFile.size} bytes on disk (expected ${bytesWritten} bytes).`
+          );
+        }
+        if (diskFile.size > 0) {
+          verifiedSize = diskFile.size;
+        }
+      } else if (lastVerifyReadErr) {
+        console.warn('[ADL DirectSaver] Non-fatal getFile() check after close():', lastVerifyReadErr);
       }
     }
 
     // Notify background coordinator that direct save completed with verified size
     let swAck: any = null;
-    try {
-      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        swAck = await chrome.runtime.sendMessage({
-          type: MSG.DIRECT_SAVE_COMPLETED,
-          id: downloadId,
-          size: verifiedSize,
-          filename: finalFilename,
-        });
+    let notifyDelivered = true;
+    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+      notifyDelivered = false;
+      const notifyDelays = [0, 250, 600];
+      let lastNotifyErr: unknown = null;
+      for (const delay of notifyDelays) {
+        if (delay > 0) {
+          await new Promise((r) => setTimeout(r, delay));
+        }
+        try {
+          swAck = await chrome.runtime.sendMessage({
+            type: MSG.DIRECT_SAVE_COMPLETED,
+            id: downloadId,
+            size: verifiedSize,
+            filename: finalFilename,
+          });
+          notifyDelivered = true;
+          break;
+        } catch (err) {
+          lastNotifyErr = err;
+        }
       }
-    } catch {
-      try {
-        await new Promise((r) => setTimeout(r, 250));
-        swAck = await chrome.runtime?.sendMessage({
-          type: MSG.DIRECT_SAVE_COMPLETED,
-          id: downloadId,
-          size: verifiedSize,
-          filename: finalFilename,
-        });
-      } catch (err) {
-        console.warn('[ADL DirectSaver] Failed to notify background service worker:', err);
+      if (!notifyDelivered && lastNotifyErr) {
+        console.warn('[ADL DirectSaver] Failed to notify background service worker:', lastNotifyErr);
       }
+    }
+
+    if (!notifyDelivered) {
+      return {
+        success: false,
+        error: 'File was saved to disk, but failed to notify extension background worker. Please reload the dashboard.',
+      };
     }
 
     if (swAck && swAck.ok === false) {
@@ -252,26 +330,34 @@ export async function streamChunksToDisk(
 
     return { success: true, bytesWritten: verifiedSize, finalFilename };
   } catch (err: any) {
-    if (!streamClosed) {
+    const rawMsg = err?.message || 'Error streaming data to disk';
+    const isCorrupted = Boolean(err?.isCorrupted);
+    const isFileLockError =
+      !isCorrupted && (
+        rawMsg.includes('state cached in an interface object') ||
+        rawMsg.includes('InvalidStateError') ||
+        rawMsg.includes('verification failed') ||
+        rawMsg.includes('locked') ||
+        rawMsg.includes('NoModificationAllowedError')
+      );
+
+    // Do not call abort() when writable.close() already failed on a Windows lock,
+    // because abort() can remove the already-written .crswap file from disk.
+    if (!streamClosed && !(closeAttempted && isFileLockError)) {
       try {
         await writable.abort();
       } catch {
         // ignore abort error
       }
     }
-    const rawMsg = err?.message || 'Error streaming data to disk';
     console.error('[ADL DirectSaver] Direct save failed:', err);
 
     let userFriendlyError = rawMsg;
-    if (
-      rawMsg.includes('state cached in an interface object') ||
-      rawMsg.includes('InvalidStateError') ||
-      rawMsg.includes('verification failed') ||
-      rawMsg.includes('locked')
-    ) {
+    if (isFileLockError) {
+      const sizeLabel = totalBytes > 0 ? formatBytes(totalBytes) : '100%';
       userFriendlyError =
         `Windows locked the destination file because it is open in File Explorer (e.g. in the Details pane) or being scanned by antivirus.\n\n` +
-        `Good news: Your downloaded data (${(totalBytes ? (totalBytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB' : '100%')}) has already been written to disk as "${finalFilename}.crswap"!\n\n` +
+        `Good news: Your downloaded data (${sizeLabel}) has already been written to disk as "${finalFilename}.crswap"!\n\n` +
         `To finalize right now:\n` +
         `1. Close File Explorer (or unselect the file) so Windows releases the lock.\n` +
         `2. Delete the 0-byte "${finalFilename}".\n` +
@@ -279,6 +365,6 @@ export async function streamChunksToDisk(
         `Or click "Save to Disk" again and choose a new filename (e.g. add "(1)") or save to a different folder.`;
     }
 
-    return { success: false, error: userFriendlyError };
+    return { success: false, error: userFriendlyError, isFileLockError, isCorrupted };
   }
 }

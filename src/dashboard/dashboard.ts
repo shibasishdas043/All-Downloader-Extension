@@ -137,15 +137,24 @@ export function handleSWMessage(msg: any): void {
         if (state.currentView === 'downloads') renderDownloadsTable();
       } else {
         const curState = state.downloads[msg.id].state || state.downloads[msg.id].status;
-        if ([DOWNLOAD_STATE.PAUSED, DOWNLOAD_STATE.CANCELLED, DOWNLOAD_STATE.COMPLETED, DOWNLOAD_STATE.ERROR].includes(curState)) {
+        const nextState = msg.state || DOWNLOAD_STATE.DOWNLOADING;
+        const isSavingTransition =
+          curState === DOWNLOAD_STATE.PAUSED &&
+          (nextState === DOWNLOAD_STATE.MERGING || nextState === DOWNLOAD_STATE.VERIFYING);
+        if (
+          !isSavingTransition &&
+          [DOWNLOAD_STATE.PAUSED, DOWNLOAD_STATE.CANCELLED, DOWNLOAD_STATE.COMPLETED, DOWNLOAD_STATE.ERROR].includes(curState)
+        ) {
           break;
         }
         (state.downloads[msg.id] as any).autoReconnecting = false;
         const prevState = curState;
-        const nextState = msg.state || DOWNLOAD_STATE.DOWNLOADING;
         Object.assign(state.downloads[msg.id], {
           state: nextState,
           status: nextState,
+          ...(nextState === DOWNLOAD_STATE.MERGING || nextState === DOWNLOAD_STATE.VERIFYING
+            ? { isReadyToSave: false }
+            : {}),
           ...(msg.received !== undefined ? { received: msg.received, receivedBytes: msg.received } : {}),
           ...(msg.total !== undefined ? { total: msg.total, filesize: msg.total } : {}),
           ...(msg.percent !== undefined ? { percent: msg.percent, progress: msg.percent } : {}),
@@ -283,6 +292,95 @@ export function handleSWMessage(msg: any): void {
   }
 }
 
+function applyDownloadsResponse(dlRes: any): void {
+  if (dlRes?.downloads) {
+    // Memory optimization: Prune items exceeding maxHistoryItems to bound memory footprint
+    const maxItems = state.settings?.maxHistoryItems || 500;
+    const sorted = [...dlRes.downloads].sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+    const kept = sorted.slice(0, maxItems);
+    const nextDownloads: Record<string, any> = {};
+    kept.forEach((d: any) => {
+      if (!d.state && d.status) d.state = d.status;
+      if (!d.status && d.state) d.status = d.state;
+      nextDownloads[d.id] = d;
+    });
+    state.downloads = nextDownloads;
+  }
+  if (dlRes?.queueOrder) state.latestQueueOrder = dlRes.queueOrder;
+}
+
+function startKeepAlivePort(): void {
+  if (typeof chrome === 'undefined' || !chrome.runtime?.connect) return;
+
+  let pingTimer: any = null;
+  let reconnectTimer: any = null;
+  let isDisposed = false;
+
+  const hasActiveWork = () =>
+    Object.values(state.downloads).some((d: any) => {
+      const st = d?.state || d?.status;
+      return (
+        st === DOWNLOAD_STATE.DOWNLOADING ||
+        st === DOWNLOAD_STATE.CONNECTING ||
+        st === DOWNLOAD_STATE.MERGING ||
+        st === DOWNLOAD_STATE.VERIFYING
+      );
+    });
+
+  const connectPort = (syncOnConnect: boolean) => {
+    if (isDisposed) return;
+    let port: chrome.runtime.Port | null = null;
+    try {
+      port = chrome.runtime.connect({ name: 'adl-ui-keepalive' });
+    } catch {
+      reconnectTimer = setTimeout(() => connectPort(true), 2_000);
+      return;
+    }
+
+    if (syncOnConnect) {
+      void sendMsg({ type: MSG.GET_DOWNLOADS }).then((dlRes) => {
+        if (!dlRes?.downloads) return;
+        applyDownloadsResponse(dlRes);
+        if (state.currentView === 'downloads') renderDownloadsTable();
+        else if (state.currentView === 'queue') renderQueue();
+        else if (state.currentView === 'history') renderHistory();
+        else if (state.currentView === 'stats') renderStats();
+        updateSidebarStats();
+        updateBadges();
+      }).catch(() => {});
+    }
+
+    pingTimer = setInterval(() => {
+      if (!port) return;
+      if (!hasActiveWork()) return;
+      try {
+        port.postMessage({ type: 'ping' });
+      } catch {
+        // onDisconnect will reconnect and re-sync
+      }
+    }, 20_000);
+
+    port.onDisconnect.addListener(() => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      port = null;
+      if (!isDisposed) {
+        reconnectTimer = setTimeout(() => connectPort(true), 1_000);
+      }
+    });
+  };
+
+  window.addEventListener('beforeunload', () => {
+    isDisposed = true;
+    if (pingTimer) clearInterval(pingTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+  });
+
+  connectPort(false);
+}
+
 async function init(): Promise<void> {
   // Load all initial data from background
   const [dlRes, setRes] = await Promise.all([
@@ -295,18 +393,7 @@ async function init(): Promise<void> {
   }
   loadSettingsUI();
 
-  if (dlRes?.downloads) {
-    // Memory optimization: Prune items exceeding maxHistoryItems to bound memory footprint
-    const maxItems = state.settings?.maxHistoryItems || 500;
-    const sorted = dlRes.downloads.sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
-    const kept = sorted.slice(0, maxItems);
-    kept.forEach((d: any) => {
-      if (!d.state && d.status) d.state = d.status;
-      if (!d.status && d.state) d.status = d.state;
-      state.downloads[d.id] = d;
-    });
-  }
-  if (dlRes?.queueOrder) state.latestQueueOrder = dlRes.queueOrder;
+  applyDownloadsResponse(dlRes);
 
   if (typeof chrome !== 'undefined' && chrome.downloads?.search) {
     chrome.downloads.search({ limit: 100, orderBy: ['-startTime'] }, (items) => {
@@ -325,6 +412,7 @@ async function init(): Promise<void> {
 
   // Listen for live updates from background service worker
   chrome.runtime.onMessage.addListener(handleSWMessage);
+  startKeepAlivePort();
 
   bindNav((view) => renderView(view));
   bindTopbar(() => {

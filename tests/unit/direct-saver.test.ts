@@ -1,5 +1,6 @@
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { isFileSystemAccessSupported, streamChunksToDisk } from '../../src/shared/direct-saver.ts';
+import { MSG } from '../../src/shared/constants.ts';
 import * as storage from '../../src/background/storage.ts';
 
 vi.mock('../../src/background/storage.ts', () => ({
@@ -124,8 +125,11 @@ describe('Direct-to-Disk Stream Saver', () => {
     const res = await streamChunksToDisk('dl-locked', 'Windows10.iso', 1, 4);
 
     expect(res.success).toBe(false);
+    expect(res.isFileLockError).toBe(true);
     expect(res.error).toBeDefined();
     expect(res.error).toContain('Windows locked the destination file');
+    expect(res.error).toContain('4 B');
+    expect(mockWritable.abort).not.toHaveBeenCalled();
     expect(storage.clearChunks).not.toHaveBeenCalled();
     expect((globalThis as any).chrome.runtime.sendMessage).not.toHaveBeenCalled();
   });
@@ -152,5 +156,100 @@ describe('Direct-to-Disk Stream Saver', () => {
     expect(res.error).toContain('Missing chunk segment');
     expect(mockWritable.abort).toHaveBeenCalled();
     expect(storage.clearChunks).not.toHaveBeenCalled();
+  });
+
+  test('streamChunksToDisk retries transient 0-byte getFile() flush delay after close() and succeeds', async () => {
+    const chunk0 = new Uint8Array([1, 2, 3, 4]);
+    vi.mocked(storage.loadChunk).mockResolvedValue(chunk0.buffer);
+
+    const mockWritable = {
+      write: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn(),
+    };
+
+    const getFileMock = vi
+      .fn()
+      .mockResolvedValueOnce({ size: 0 })
+      .mockResolvedValueOnce({ size: 4 });
+
+    const mockFileHandle = {
+      name: 'Topaz.zip',
+      createWritable: vi.fn().mockResolvedValue(mockWritable),
+      getFile: getFileMock,
+    };
+
+    (globalThis as any).window.showSaveFilePicker = vi.fn().mockResolvedValue(mockFileHandle);
+
+    const res = await streamChunksToDisk('dl-flush-delay', 'Topaz.zip', 1, 4);
+
+    expect(res.success).toBe(true);
+    expect(res.isFileLockError).toBeUndefined();
+    expect(res.bytesWritten).toBe(4);
+    expect(getFileMock).toHaveBeenCalledTimes(2);
+    expect((globalThis as any).chrome.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: MSG.DIRECT_SAVE_COMPLETED,
+        id: 'dl-flush-delay',
+        size: 4,
+      })
+    );
+  });
+
+  test('streamChunksToDisk does not trigger isFileLockError if SW completion message fails after retries', async () => {
+    const chunk0 = new Uint8Array([1, 2, 3, 4]);
+    vi.mocked(storage.loadChunk).mockResolvedValue(chunk0.buffer);
+
+    const mockWritable = {
+      write: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn(),
+    };
+
+    const mockFileHandle = {
+      name: 'Topaz.zip',
+      createWritable: vi.fn().mockResolvedValue(mockWritable),
+      getFile: vi.fn().mockResolvedValue({ size: 4 }),
+    };
+
+    (globalThis as any).window.showSaveFilePicker = vi.fn().mockResolvedValue(mockFileHandle);
+    (globalThis as any).chrome.runtime.sendMessage = vi.fn().mockRejectedValue(new Error('SW asleep'));
+
+    const res = await streamChunksToDisk('dl-sw-ack-fail', 'Topaz.zip', 1, 4);
+
+    expect(res.success).toBe(false);
+    expect(res.isFileLockError).toBeUndefined();
+    expect(res.error).toContain('failed to notify extension background worker');
+    expect((globalThis as any).chrome.runtime.sendMessage).toHaveBeenCalledTimes(3);
+  });
+
+  test('streamChunksToDisk aborts write without committing if .zip lacks EOCD trailer', async () => {
+    const truncatedZip = new Uint8Array(2048);
+    truncatedZip.set([0x50, 0x4b, 0x03, 0x04], 0); // Valid header, missing PK\x05\x06 EOCD trailer
+    vi.mocked(storage.loadChunk).mockResolvedValue(truncatedZip.buffer);
+
+    const mockWritable = {
+      write: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const mockFileHandle = {
+      name: 'Damaged.zip',
+      createWritable: vi.fn().mockResolvedValue(mockWritable),
+      getFile: vi.fn(),
+    };
+
+    (globalThis as any).window.showSaveFilePicker = vi.fn().mockResolvedValue(mockFileHandle);
+
+    const res = await streamChunksToDisk('dl-corrupt-zip', 'Damaged.zip', 1, 2048);
+
+    expect(res.success).toBe(false);
+    expect(res.isCorrupted).toBe(true);
+    expect(res.isFileLockError).toBe(false);
+    expect(res.error).toContain('End-of-Central-Directory');
+    expect(mockWritable.close).not.toHaveBeenCalled();
+    expect(mockWritable.abort).toHaveBeenCalledTimes(1);
+    expect((globalThis as any).chrome.runtime.sendMessage).not.toHaveBeenCalled();
   });
 });

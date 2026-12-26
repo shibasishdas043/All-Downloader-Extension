@@ -72,6 +72,7 @@ export const MSG = Object.freeze({
   SHOW_IN_FOLDER:      'SHOW_IN_FOLDER',
   OPEN_FILE:           'OPEN_FILE',
   DIRECT_SAVE_COMPLETED: 'DIRECT_SAVE_COMPLETED',
+  SAVE_VIA_BROWSER:    'SAVE_VIA_BROWSER',
   CLEAN_CHUNK_CACHE:   'CLEAN_CHUNK_CACHE',
 
   // Offscreen document messaging (Zero-copy Blob URL generation)

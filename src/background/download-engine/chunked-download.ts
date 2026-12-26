@@ -14,6 +14,7 @@ import type { ChunkedDownloadParams, SegmentDescriptor, SegmentFetchParams } fro
 import { getRegistryEntry } from './registry.js';
 import { sleep } from './throttler.js';
 import { hostGovernor, HostConnectionGovernor, getNormalizedOrigin } from './host-governor.js';
+import { isHtmlOrErrorPayload } from '../../shared/archive-integrity.js';
 
 export const MAX_SEGMENTS = 16;
 export const MIN_SEGMENT_BYTES = 512 * 1024; // 512 KB minimum segment size
@@ -456,6 +457,17 @@ export async function fetchSegmentOnce({
       throw new Error(`Server returned HTML webpage instead of binary chunk for segment ${seg.index}`);
     }
 
+    // Reject transparent compression on ranged requests: byte offsets become invalid
+    // once fetch() decompresses Content-Encoding: gzip/br/deflate/zstd.
+    const contentEncoding = (res.headers.get('Content-Encoding') || '').trim().toLowerCase();
+    if (contentEncoding && contentEncoding !== 'identity') {
+      try { await res.body?.cancel(); } catch {}
+      controller.signal.removeEventListener('abort', onAbort);
+      throw new RangeNotSupportedError(
+        `Server applied Content-Encoding (${contentEncoding}) to range segment ${seg.index}`
+      );
+    }
+
     // Handle RFC 7232 precondition failed (file changed on server)
     if (res.status === 412) {
       try { await res.body?.cancel(); } catch {}
@@ -488,36 +500,40 @@ export async function fetchSegmentOnce({
       }
 
       const contentRange = res.headers.get('Content-Range');
-      if (contentRange) {
-        const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
-        if (match) {
-          const serverStart = parseInt(match[1], 10);
-          const serverEnd = parseInt(match[2], 10);
-          if (serverStart !== currentOffset) {
-            try { await res.body?.cancel(); } catch {}
-            controller.signal.removeEventListener('abort', onAbort);
-            throw new RangeNotSupportedError(
-              `Content-Range start offset mismatch: expected ${currentOffset}, got ${serverStart}`
-            );
-          }
-          if (serverEnd < currentOffset || serverEnd > seg.end) {
-            try { await res.body?.cancel(); } catch {}
-            controller.signal.removeEventListener('abort', onAbort);
-            throw new RangeNotSupportedError(
-              `Content-Range end offset mismatch: expected <= ${seg.end}, got ${serverEnd}`
-            );
-          }
-          const expectedTotal = totalSize || download.filesize || 0;
-          if (match[3] !== '*' && expectedTotal > 0) {
-            const serverTotal = parseInt(match[3], 10);
-            if (serverTotal !== expectedTotal) {
-              try { await res.body?.cancel(); } catch {}
-              controller.signal.removeEventListener('abort', onAbort);
-              throw new ResourceModifiedError(
-                `Resource size changed during download: expected ${expectedTotal}, got ${serverTotal}`
-              );
-            }
-          }
+      const match = contentRange ? contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i) : null;
+      if (!match) {
+        try { await res.body?.cancel(); } catch {}
+        controller.signal.removeEventListener('abort', onAbort);
+        throw new RangeNotSupportedError(
+          `Missing or invalid Content-Range header on HTTP 206 for segment ${seg.index}`
+        );
+      }
+
+      const serverStart = parseInt(match[1], 10);
+      const serverEnd = parseInt(match[2], 10);
+      if (serverStart !== currentOffset) {
+        try { await res.body?.cancel(); } catch {}
+        controller.signal.removeEventListener('abort', onAbort);
+        throw new RangeNotSupportedError(
+          `Content-Range start offset mismatch: expected ${currentOffset}, got ${serverStart}`
+        );
+      }
+      if (serverEnd < currentOffset || serverEnd > seg.end) {
+        try { await res.body?.cancel(); } catch {}
+        controller.signal.removeEventListener('abort', onAbort);
+        throw new RangeNotSupportedError(
+          `Content-Range end offset mismatch: expected <= ${seg.end}, got ${serverEnd}`
+        );
+      }
+      const expectedTotal = totalSize || download.filesize || 0;
+      if (match[3] !== '*' && expectedTotal > 0) {
+        const serverTotal = parseInt(match[3], 10);
+        if (serverTotal !== expectedTotal) {
+          try { await res.body?.cancel(); } catch {}
+          controller.signal.removeEventListener('abort', onAbort);
+          throw new ResourceModifiedError(
+            `Resource size changed during download: expected ${expectedTotal}, got ${serverTotal}`
+          );
         }
       }
     } else if (!res.ok) {
@@ -535,6 +551,7 @@ export async function fetchSegmentOnce({
 
     let currentBatch: Uint8Array[] = [];
     let currentBatchBytes = 0;
+    let sniffedOffsetZero = currentOffset > 0 || /\.(html?|xhtml|svg|xml|txt|json)$/i.test(download.filename || '');
 
     try {
       while (true) {
@@ -542,6 +559,12 @@ export async function fetchSegmentOnce({
         if (done) break;
 
         if (value && value.byteLength > 0) {
+          if (!sniffedOffsetZero) {
+            sniffedOffsetZero = true;
+            if (isHtmlOrErrorPayload(value)) {
+              throw new Error(`Server returned an HTML/text error payload instead of "${download.filename}"`);
+            }
+          }
           const expectedTotalSeg = seg.end - seg.start + 1;
           if (seg.received + value.byteLength > expectedTotalSeg) {
             throw new RangeNotSupportedError(

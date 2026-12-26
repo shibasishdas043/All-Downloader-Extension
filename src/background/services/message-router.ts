@@ -1,7 +1,7 @@
 // ============================================================
 //  All-Downloader — Service Worker Message Router
 // ============================================================
-import { MSG, DOWNLOAD_STATE } from '../../shared/constants.js';
+import { MSG, DOWNLOAD_STATE, MAX_CHUNKABLE_SIZE_BYTES } from '../../shared/constants.js';
 import {
   loadDownloads, getDownload, deleteDownload,
   loadSettings, saveSettings, clearHistory, pruneOrphanChunks
@@ -75,12 +75,16 @@ export async function handleMessage(
     }
 
     case MSG.PAUSE_DOWNLOAD: {
-      if (coordinator.isStreamDownload(msg.id)) {
+      const dl = await getDownload(msg.id);
+      const state = dl?.status || (dl as any)?.state;
+      if (state === DOWNLOAD_STATE.MERGING || state === DOWNLOAD_STATE.VERIFYING) {
+        const ok = await coordinator.pauseMergingDownload(msg.id);
+        return { ok };
+      }
+      if (coordinator.isActiveNativeStreamDownload(msg.id)) {
         await coordinator.pauseStreamDownload(msg.id);
         return { ok: true };
       }
-      const dl = await getDownload(msg.id);
-      const state = dl?.status || (dl as any)?.state;
       if (!dl || (state !== DOWNLOAD_STATE.DOWNLOADING && state !== DOWNLOAD_STATE.CONNECTING)) return { ok: false };
       coordinator.autoRetryBudget.delete(msg.id);
       pauseDownload(msg.id);
@@ -93,7 +97,7 @@ export async function handleMessage(
     }
 
     case MSG.RESUME_DOWNLOAD: {
-      if (coordinator.isStreamDownload(msg.id)) {
+      if (coordinator.isActiveNativeStreamDownload(msg.id)) {
         const resumed = await coordinator.resumeStreamDownload(msg.id);
         if (resumed) return { ok: true };
       }
@@ -114,7 +118,7 @@ export async function handleMessage(
     }
 
     case MSG.CANCEL_DOWNLOAD: {
-      if (coordinator.isStreamDownload(msg.id)) {
+      if (coordinator.isActiveNativeStreamDownload(msg.id)) {
         await coordinator.cancelStreamDownload(msg.id);
         return { ok: true };
       }
@@ -147,6 +151,17 @@ export async function handleMessage(
     case MSG.DIRECT_SAVE_COMPLETED: {
       const updated = await coordinator.handleDirectSaveCompleted(msg.id, msg.size, msg.filename);
       return { ok: Boolean(updated) };
+    }
+
+    case MSG.SAVE_VIA_BROWSER: {
+      const dl = await getDownload(msg.id);
+      if (!dl) return { ok: false, error: 'Download not found' };
+      const totalSize = dl.filesize || dl.total || dl.receivedBytes || 0;
+      if (totalSize >= MAX_CHUNKABLE_SIZE_BYTES) {
+        return { ok: false, error: 'File exceeds 1.5 GB browser blob save limit; please save to a different folder or filename.' };
+      }
+      void coordinator.saveExistingDownloadToDisk(dl, true);
+      return { ok: true };
     }
 
     case MSG.RETRY_DOWNLOAD: {

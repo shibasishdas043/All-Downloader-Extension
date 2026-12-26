@@ -6,6 +6,7 @@
 import { MSG } from '../shared/constants.js';
 import { loadAllChunks } from '../background/storage.js';
 import { computeBlobSha256 } from '../shared/streaming-sha256.js';
+import { inspectBinaryIntegrity, extractHeadBytes, extractTailBytesFromChunks } from '../shared/archive-integrity.js';
 
 interface ActiveBlobRecord {
   downloadId: string;
@@ -21,7 +22,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .then((res) => sendResponse(res))
       .catch((err) => {
         console.error('[ADL Offscreen] Create Blob URL failed:', err);
-        sendResponse({ success: false, error: err?.message || String(err) });
+        sendResponse({
+          success: false,
+          error: err?.message || String(err),
+          isIntegrityFailure: Boolean((err as any)?.isIntegrityFailure),
+        });
       });
     return true; // Keep message channel open for async response
   }
@@ -101,11 +106,12 @@ async function handleDirectDownload(params: {
 async function handleCreateBlobUrl(params: {
   downloadId: string;
   chunkCount: number;
+  filename?: string;
   mimeType?: string;
   verifyHash?: boolean;
   expectedSize?: number;
 }): Promise<{ success: boolean; blobUrl: string; size: number; sha256?: string }> {
-  const { downloadId, chunkCount, mimeType, verifyHash, expectedSize } = params;
+  const { downloadId, chunkCount, filename, mimeType, verifyHash, expectedSize } = params;
 
   if (!downloadId || chunkCount <= 0) {
     throw new Error(`Invalid downloadId (${downloadId}) or chunkCount (${chunkCount})`);
@@ -124,6 +130,12 @@ async function handleCreateBlobUrl(params: {
     }
   }
 
+  const headBytes = await extractHeadBytes(chunks[0]);
+  const tailBytes = await extractTailBytesFromChunks(
+    async (i) => chunks[i] ?? null,
+    chunks.length
+  );
+
   // 2. Construct composite Blob (Blink C++ creates zero-copy composite file reference)
   const compositeBlob = new Blob(chunks as BlobPart[], {
     type: mimeType || 'application/octet-stream',
@@ -136,9 +148,26 @@ async function handleCreateBlobUrl(params: {
   chunks.length = 0;
 
   if (expectedSize && expectedSize > 0 && compositeBlob.size !== expectedSize) {
-    throw new Error(
+    const sizeErr = new Error(
       `Assembled size mismatch for ${downloadId}: got ${compositeBlob.size} bytes, expected ${expectedSize} bytes`
     );
+    (sizeErr as any).isIntegrityFailure = true;
+    throw sizeErr;
+  }
+
+  if (filename) {
+    const check = inspectBinaryIntegrity({
+      filename,
+      mimeType,
+      totalBytes: compositeBlob.size,
+      headBytes,
+      tailBytes,
+    });
+    if (!check.ok) {
+      const corruptErr = new Error(check.reason || 'Downloaded archive failed integrity check');
+      (corruptErr as any).isIntegrityFailure = true;
+      throw corruptErr;
+    }
   }
 
   // 3. Compute SHA-256 checksum if integrity verification is requested

@@ -862,7 +862,7 @@ body {
 .dl-table td.col-actions {
   padding-left: 8px;
   padding-right: 20px;
-  overflow: visible;
+  overflow: hidden;
 }
 
 .dl-table tbody tr {
@@ -896,14 +896,14 @@ body {
 }
 
 .col-file {
-  width: 28%;
-  min-width: 220px;
-  max-width: 360px;
+  width: 25%;
+  min-width: 190px;
+  max-width: 340px;
 }
 
 .col-size {
-  width: 17%;
-  min-width: 160px;
+  width: 16%;
+  min-width: 140px;
   text-align: right !important;
 }
 
@@ -912,13 +912,13 @@ th.col-size {
 }
 
 .col-progress {
-  width: 17%;
-  min-width: 160px;
+  width: 16%;
+  min-width: 140px;
 }
 
 .col-speed {
-  width: 12%;
-  min-width: 105px;
+  width: 11%;
+  min-width: 98px;
   text-align: right !important;
 }
 
@@ -928,7 +928,7 @@ th.col-speed {
 
 .col-eta {
   width: 8%;
-  min-width: 80px;
+  min-width: 76px;
   text-align: right !important;
 }
 
@@ -937,8 +937,8 @@ th.col-eta {
 }
 
 .col-status {
-  width: 12%;
-  min-width: 125px;
+  width: 13%;
+  min-width: 136px;
   text-align: center !important;
 }
 
@@ -954,8 +954,8 @@ td.col-status,
 }
 
 .col-actions {
-  width: 140px;
-  min-width: 140px;
+  width: 184px;
+  min-width: 184px;
   text-align: right !important;
 }
 
@@ -1194,6 +1194,37 @@ tr[data-state="cancelled"] .tbl-progress-label {
   animation: blinkBadge 1.2s ease-in-out infinite;
 }
 
+.status-badge.merging {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.status-badge.merging .status-dot {
+  background: #bae6fd;
+  animation: pulseDotSmooth 1.4s ease-in-out infinite;
+}
+
+.status-badge.verifying {
+  background: #4f46e5;
+  color: #ffffff;
+}
+
+.status-badge.verifying .status-dot {
+  background: #c7d2fe;
+  animation: pulseDotSmooth 1.4s ease-in-out infinite;
+}
+
+@keyframes pulseDotSmooth {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.75);
+  }
+}
+
 .status-badge.ready-save {
   background: linear-gradient(135deg, #059669 0%, #047857 100%);
   color: #ffffff;
@@ -1276,7 +1307,8 @@ tr[data-state="cancelled"] .tbl-progress-label {
 
 .row-btn.row-btn-save-disk {
   width: auto !important;
-  min-width: fit-content;
+  min-width: 112px;
+  max-width: 130px;
   height: 28px;
   padding: 0 10px;
   gap: 6px;
@@ -1296,7 +1328,7 @@ tr[data-state="cancelled"] .tbl-progress-label {
   cursor: pointer;
   box-shadow: 0 2px 6px rgba(16, 185, 129, 0.35);
   animation: pulseReadyBtn 2.2s infinite ease-in-out;
-  transition: all var(--transition-fast);
+  transition: transform var(--transition-fast), box-shadow var(--transition-fast), opacity var(--transition-fast);
 }
 
 .row-btn.row-btn-save-disk svg {
@@ -1324,12 +1356,16 @@ tr[data-state="cancelled"] .tbl-progress-label {
 }
 
 .row-btn.row-btn-save-disk.loading {
-  opacity: 0.8;
+  opacity: 0.92;
   pointer-events: none;
   cursor: wait;
+  animation: none;
+  transform: none;
+  background: #0284c7 !important;
+  box-shadow: 0 2px 6px rgba(2, 132, 199, 0.28);
 }
 
-.row-btn.row-btn-save-disk.loading svg {
+.row-btn.row-btn-save-disk.loading svg.save-spinner-svg {
   animation: spinSaveIcon 0.8s linear infinite;
 }
 

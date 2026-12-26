@@ -461,8 +461,10 @@ body {
 }
 
 .ctrl-save-disk.loading {
-  opacity: 0.7;
+  opacity: 0.88;
   pointer-events: none;
+  animation: none;
+  background: #0284c7 !important;
 }
 
 .dl-status-text.ready-save {
